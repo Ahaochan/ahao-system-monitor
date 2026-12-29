@@ -1,4 +1,4 @@
-"""python clients/python/example.py /absolute/path/to/sidecar"""
+"""python sdk/python/example.py /absolute/path/to/sidecar"""
 import asyncio
 import json
 import os

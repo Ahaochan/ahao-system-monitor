@@ -28,4 +28,4 @@ const directories = directoryRows(current).map(d => ({ label: d.name, size: dire
 
 ## 开发和验收
 
-在 frontend 目录中：现有 TypeScript 编译器运行 `tsc -p tsconfig.json`，之后 `node --test index.test.mjs`；提供已构建 `lib/`，仅使用或运行验收不需装包。测试覆盖 warm-up、权限缺失、空闲阈值、同名池与 TID、独立分组、明确缺口、峰值聚合及部分目录统计。
+在 `sdk/view/` 目录中：现有 TypeScript 编译器运行 `tsc -p tsconfig.json`，之后 `node --test index.test.mjs`；提供已构建 `lib/`，仅使用或运行验收不需装包。测试覆盖 warm-up、权限缺失、空闲阈值、同名池与 TID、独立分组、明确缺口、峰值聚合及部分目录统计。

@@ -39,7 +39,7 @@ if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Do not pass -O: this check uses assertions.")
     if len(sys.argv) != 2:
-        raise SystemExit("usage: python -B clients/tests/live_examples.py <sidecar-executable>")
+        raise SystemExit("usage: python -B sdk/tests/live_examples.py <sidecar-executable>")
     binary = str(Path(sys.argv[1]).resolve(strict=True))
-    verify([sys.executable, "-B", "clients/python/example.py", binary], "python-host")
-    verify(["node", "clients/node/example.mjs", binary], "node-host")
+    verify([sys.executable, "-B", "sdk/python/example.py", binary], "python-host")
+    verify(["node", "sdk/node/example.mjs", binary], "node-host")

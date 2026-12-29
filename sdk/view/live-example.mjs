@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { MonitorClient } from '../clients/node/monitor-client.mjs';
+import { MonitorClient } from '../node/monitor-client.mjs';
 import { normalizeSample, processRows, threadRows, directoryRows, trendSeries, formatBytes } from './lib/index.mjs';
-if(process.argv.length!==3) throw Error('Usage: node frontend/live-example.mjs <path-to-sidecar.exe>');
+if(process.argv.length!==3) throw Error('Usage: node sdk/view/live-example.mjs <path-to-sidecar.exe>');
 const m=new MonitorClient(resolve(process.argv[2]));
 try {
   await m.hello();
