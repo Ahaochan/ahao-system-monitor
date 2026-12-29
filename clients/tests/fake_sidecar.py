@@ -15,6 +15,11 @@ for line in sys.stdin.buffer:
         print(json.dumps({"v": 1, "id": q["id"], "ok": False,
                           "error": {"code": "invalid_config", "message": "unknown group"}}), flush=True)
         continue
+    if op == "configure" and mode == "stale-config" and any(
+            not Path(d["path"]).is_dir() for d in q["directories"]):
+        print(json.dumps({"v": 1, "id": q["id"], "ok": False,
+                          "error": {"code": "invalid_config", "message": "directory missing"}}), flush=True)
+        continue
     if op == "configure":
         config = {k: q[k] for k in ("groups", "directories")}
     if op == "sample":
@@ -26,7 +31,7 @@ for line in sys.stdin.buffer:
             sys.stdout.buffer.write(b"a" * (9 * 1024 * 1024))
             sys.stdout.buffer.flush()
             continue
-        elif mode == "crash-once" and not marker.exists():
+        elif mode in ("crash-once", "stale-config") and not marker.exists():
             marker.write_text("crash", encoding="utf-8")
             sys.exit(32)
     data = {"op": op, "config": config, "id": q["id"], "pid": os.getpid(),

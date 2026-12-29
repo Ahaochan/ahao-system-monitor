@@ -85,10 +85,14 @@ export class MonitorClient {
     return this.#enqueue(async () => {
       if (this.#closed) throw Error("client is closed");
       if (this.#next > performance.now()) throw new TransportError("sidecar cooling down");
+      let fresh = false;
       try {
         if (!this.#state || this.#state.dead) {
+          if (this.#state) await this.#wait(this.#state, 2000);
           const s = this.#start();
-          if (this.#config !== null) {
+          fresh = true;
+          // Explicit replacements can repair a stale saved configuration.
+          if (this.#config !== null && op !== "configure") {
             try { await this.#exchange(s, "configure", this.#config); }
             catch (e) { throw new TransportError("could not restore last accepted configuration: " + e.message); }
           }
@@ -98,7 +102,13 @@ export class MonitorClient {
         if (op === "configure") this.#config = fields;
         return data;
       } catch (e) {
-        if (e instanceof RangeError || e instanceof RemoteError || e instanceof TypeError) throw e;
+        if (e instanceof RangeError || e instanceof RemoteError || e instanceof TypeError) {
+          if (fresh && op === "configure" && this.#state) {
+            const s = this.#state; this.#state = null;
+            this.#abort(s, "closing unconfigured replacement"); await this.#wait(s, 2000);
+          }
+          throw e;
+        }
         this.#next = performance.now() + Math.min(10000, this.#backoff * 2**Math.min(this.#failures++, 6));
         if (this.#state) {
           const s = this.#state; this.#state = null;

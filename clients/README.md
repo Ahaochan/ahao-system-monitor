@@ -25,3 +25,5 @@ node --test clients/tests/client.test.mjs
 Node 测试会启动同目录的 Python **测试替身**；可用环境变量 `PYTHON` 指定解释器。Node 实际运行 SDK **不需要 Python**。错误 ID、输出超长、进程无响应、进程崩溃/配置恢复、无效配置不替换成功配置、正常 shutdown 均有覆盖。设备指标的准确性则应使用真实 exe 验收，不能由上述替身测试证明。
 
 构建完成后，在 Windows 仓库根目录执行 `python -B clients/tests/live_examples.py dist/ahao-system-monitor.exe`。它会验证两个真实宿主各自 PID、线程、RSS 与第二帧 CPU，而不只是检查能否启动。
+
+恢复时，如果目录已迁移导致旧配置不可用，宿主可在退避结束后直接发送新的 configure 替换，不必先恢复旧配置。替换被拒绝时，仍保留最后成功的配置，并关闭尚未配置成功的新子进程；不会从空配置返回假成功的样本。

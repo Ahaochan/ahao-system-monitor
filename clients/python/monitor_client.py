@@ -98,14 +98,19 @@ class MonitorClient:
             remaining = self._next - time.monotonic()
             if remaining > 0:
                 raise TransportError(f"sidecar cooling down: {remaining:.2f}s")
+            fresh = False
             try:
+                if self._proc is not None and self._proc.returncode is not None:
+                    await self._dispose()
                 if self._proc is None:
                     self._proc = await asyncio.wait_for(asyncio.create_subprocess_exec(
                         *self._argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.DEVNULL, limit=_RESPONSE_LIMIT,
                         creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)),
                         self._timeout)
-                    if self._config is not None:
+                    fresh = True
+                    # A replacement config must be able to repair an invalid saved config.
+                    if self._config is not None and op != "configure":
                         try:
                             await self._exchange("configure", self._config)
                         except RemoteError as exc:
@@ -115,6 +120,11 @@ class MonitorClient:
                 if op == "configure":
                     self._config = fields
                 return result
+            except (RemoteError, ValueError, TypeError, RecursionError, OverflowError):
+                if fresh and op == "configure":
+                    # No accepted state exists in this child. Keep the last successful config.
+                    await self._dispose()
+                raise
             except asyncio.CancelledError:
                 await self._dispose()
                 raise

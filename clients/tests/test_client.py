@@ -55,6 +55,28 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotEqual(fresh["pid"], old_pid)
                 self.assertTrue(fresh["include_disk"])
 
+    async def test_repair_stale_config_after_crash(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            marker = root / "marker"
+            old = root / "old"
+            old.mkdir()
+            async with self.client("stale-config", [str(marker)], backoff=0) as m:
+                await m.configure({"directories": [{"name": "old", "path": str(old)}]})
+                with self.assertRaises(TransportError):
+                    await m.sample()
+                old.rmdir()
+                # An explicit attempt must reach the child even when replay could never succeed.
+                with self.assertRaisesRegex(RemoteError, "directory missing"):
+                    await m.configure({"directories": [{"name": "bad", "path": str(root / "missing")}]})
+                # Failed replacement must not let a sample leak from an unconfigured child.
+                with self.assertRaisesRegex(TransportError, "restore last accepted configuration"):
+                    await m.sample()
+                cfg = {"groups": [], "directories": [{"name": "valid", "path": str(root)}]}
+                await m.configure(cfg)
+                value = await m.sample(include_disk=True)
+                self.assertEqual(value["config"], cfg)
+
     async def test_missing_executable(self):
         async with MonitorClient(str(HERE / "not-a-sidecar.exe")) as m:
             with self.assertRaises(TransportError):

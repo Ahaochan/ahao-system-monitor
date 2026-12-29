@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, access } from "node:fs/promises";
+import { mkdtemp, rm, access, mkdir, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -55,4 +55,20 @@ test("missing executable", async () => {
   const m = new MonitorClient(join(tmpdir(), "no-such-sidecar-impossible.exe"));
   try { await assert.rejects(m.hello(), TransportError); }
   finally { await m.close(); }
+});
+
+test("repair a formerly valid directory configuration after child crash", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "monitor-test-")), old = join(dir, "old");
+  const m = client("stale-config", [join(dir, "marker")], { backoffMs: 0 });
+  try {
+    await mkdir(old);
+    await m.configure({ directories: [{ name: "old", path: old }] });
+    await assert.rejects(m.sample(), TransportError);
+    await rmdir(old);
+    await assert.rejects(m.configure({ directories: [{ name: "bad", path: join(dir, "missing") }] }), RemoteError);
+    await assert.rejects(m.sample(), /restore last accepted configuration/);
+    const cfg = { groups: [], directories: [{ name: "valid", path: dir }] };
+    await m.configure(cfg);
+    assert.deepEqual((await m.sample({ include_disk: true })).config, cfg);
+  } finally { await m.close(); await rm(dir, { recursive: true, force: true }); }
 });

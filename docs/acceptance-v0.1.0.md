@@ -8,7 +8,7 @@
 - 大小：545,792 字节；SHA-256：`97875A2E4CAB79A8F8F24D413031DA7A6C1A62FC0C7ACCF6C7088D12DDADF20D`
 - 首次测试和最终发布均从锁定依赖的隔离缓存离线构建。普通/延迟 PE 依赖需由后续发行复核；本机已验证普通导入为 Windows 系统 DLL，无 Rust、Python、Node 运行时依赖和额外第三方 DLL。
 - Rust 单元与 Windows 实测：11/11（包括 PID/TID 代际、空/缺失目录、真实目录联接、协议错误、首次 CPU 暖机）。
-- Python SDK：4/4；Node SDK：7/7；展示内核：9/9；前端 TypeScript strict 编译通过。
+- Python SDK：5/5；Node SDK：8/8；展示内核：9/9；前端 TypeScript strict 编译通过。SDK 额外覆盖已登记目录消失、子进程崩溃后显式更正配置的恢复路径。
 - 同一正式 EXE 在 Python 和 Node 宿主实际运行，采集各自 PID、真实软件线程及两帧 CPU；前端实际解包两帧日志并生成趋势数据，均关闭子进程。
 
 ## 小规模真实指标对照
