@@ -1,6 +1,6 @@
 # 协议 v1：本地 stdin / stdout
 
-每个 UTF-8 JSON 对象独占一行，换行结尾；没有 HTTP 端口、订阅推送或后台主动输出。stdout 只含响应，stderr 与协议分开。按请求逐行读取响应；客户端通过 `id` 配对，调用方应自行保证未结束请求的 ID 唯一。不要发 pretty-printed 多行 JSON。单行请求最多 65,536 字节（不含 LF）；`id` 为 1–128 个 UTF-8 字节。关闭 stdin 也会结束进程。
+每个 UTF-8 JSON 对象独占一行，换行结尾；没有 HTTP 端口、订阅推送或后台主动输出。stdout 只含响应，stderr 与协议分开。按请求逐行读取响应；客户端通过 `id` 配对，调用方应自行保证未结束请求的 ID 唯一。不要发 pretty-printed 多行 JSON。单行请求最多 65,536 个 UTF-8 内容字节（LF 或 CRLF 行尾不计）；响应行至多 8,388,608 字节（含 LF；这是单帧传输预算，不是 Sidecar 进程内存上限）。完整 JSON 后直接 EOF 仍兼容，但宿主应发送标准换行；`id` 为 1–128 个 UTF-8 字节。关闭 stdin 也会结束进程。
 
 ## 四种操作
 
@@ -16,7 +16,7 @@
 | 操作 | 返回的 `data` 和边界 |
 |---|---|
 | `hello` | `name,version,protocol_version,platform,capabilities`。程序版本与协议版本不是一回事；旧宿主应忽略不认识的**响应**字段。 |
-| `configure` | 全量替换，非增量合并；省略的组/目录列表视为空。返回生效的 `groups,directories` 数量。配置无效则保留旧配置；成功会重置 CPU 基线。 |
+| `configure` | 全量替换，非增量合并；省略的组/目录列表视为空。返回生效的 `groups,directories` 数量。配置无效则保留旧配置；成功时重新绑定当前根 PID 身份；主机及连续采样的相同进程/线程身份保留有效差分基线，新身份仍需预热。 |
 | `sample` | `include_threads`、`include_disk` 都是布尔值，默认 false；未请求的线程/目录列表为空，不代表系统无此类数据。主机及已注册进程照常采集。 |
 | `shutdown` | 回应 `{"shutdown":true}` 后退出。 |
 
@@ -26,7 +26,7 @@
 {"v":1,"id":"2","ok":false,"error":{"code":"invalid_config","message":"invalid directory name or path; supply an absolute local project directory"}}
 ```
 
-不可解码的输入、超长行或非法 ID 可返回 `id:null`；下一行仍独立处理。错误代码还包括 `invalid_json`、`invalid_request`、`line_too_long`、`unknown_op`、`unsupported_version`。操作及配置只接受协议明确列出的请求字段。**收到 ok:true 是请求成功，不代表所有指标都可用。** 检查每层的 `issues`、字段的 `null` 和目录的 `partial`。
+不可解码的输入、超长行或非法 ID 可返回 `id:null`；下一行仍独立处理。错误代码还包括 `invalid_json`、`invalid_request`、`line_too_long`、`unknown_op`、`unsupported_version`、`response_too_large`（极端情况下不能在响应预算内保留基础快照）。操作及配置只接受协议明确列出的请求字段。**收到 ok:true 是请求成功，不代表所有指标都可用。** 检查每层的 `issues`、字段的 `null` 和目录的 `partial`。
 
 ## 范围与身份
 
@@ -54,10 +54,10 @@
 | directory | partial / issues | 根在采样前消失或不可读时 bytes/files 为 null；可读空目录为 0。中途受限时 partial=true，数字仅为已遍历下界。 |
 | directory | volume_total_bytes / volume_available_bytes | 所在卷按调用用户可见的容量/可用量，不是该目录大小。不可把同卷多个目录的容量相加。 |
 
-主机、进程、线程、目录和整个快照均可包含 `issues: string[]`；保留诊断文字，但不要把自由诊断文本当永久枚举。系统指标是顺序采样，非原子快照。CPU 首帧、重新配置和身份变化时应先预热；线程关闭后再启用，也需两次**连续启用线程**的样本。不可用值保留 `null`；图表上画缺口而不是 0。
+主机、进程、线程、目录和整个快照均可包含 `issues: string[]`；保留诊断文字；除以下明确约定外，不要把自由诊断文本当永久枚举。顶层 `process_scope_partial` / `thread_scope_partial` 表示对应范围不完整。超过响应字节预算时优先保留主机、进程和目录指标、裁减线程明细，顶层同时标记 `thread_scope_partial`、`threads:response_budget`，被裁减的进程标记 `threads:response_budget`。不要把部分合计显示成完整结果。系统指标是顺序采样，非原子快照。CPU 首帧及身份变化时需预热；重新配置不重置仍连续采样的相同身份及主机基线；线程关闭后再启用，也需两次**连续启用线程**的样本。不可用值保留 `null`；图表上画缺口而不是 0。
 
 ## 成本与平台
 
-这里只承诺 Windows 实现（使用 GetThreadDescription，依赖 Windows 10 1607 或更新系统相应 API）；不能据此宣称任一 Windows 版本或其它 OS 都已验收。正常路径无需管理员权限；受保护进程无法读取时必须接受部分结果，而不是为监控提权。
+这里只承诺 Windows 实现；线程描述 API 按运行时可用性查询，不存在时线程名为 null，不影响启动或其他指标。Windows 10 1607 的可选 API 兼容路径不是旧系统真机验收；实际已验收平台见版本验收记录。正常路径无需管理员权限；受保护进程无法读取时必须接受部分结果，而不是为监控提权。
 
-进程/线程有上限及协作式工作预算（进程范围 256，线程候选 4096，约 3 秒软预算）。每个目录递归上限 64 层、20,000 项、250 毫秒软预算；跳过符号链接、目录联接等重解析点。软预算不是对阻塞系统调用的硬实时保证；大量文件可能每次都得到下界，并不会自动断点补全。处于包含关系的目录可重复统计同一文件，不应直接求和。
+进程/线程有上限及协作式工作预算（进程范围 256，线程候选 4096，约 3 秒软预算）。配置根路径从卷根起最多 64 个正常目录组件（超限返回 `invalid_config`，不是扫描截断）；每个目录独立递归上限 64 层（扫描根为第 1 层）、20,000 项、250 毫秒软预算；跳过符号链接、目录联接等重解析点。软预算不是对阻塞系统调用的硬实时保证；大量文件可能每次都得到下界，并不会自动断点补全。处于包含关系的目录可重复统计同一文件，不应直接求和。

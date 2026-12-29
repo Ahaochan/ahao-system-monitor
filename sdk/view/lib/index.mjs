@@ -67,6 +67,14 @@ const pctKey = (b = 'single') => b === 'machine' ? 'cpu_machine_percent' : 'cpu_
 const matches = (values, q) => !q?.trim() || values.some(v => v !== null && String(v).toLowerCase().includes(q.trim().toLowerCase()));
 const desc = (a, b) => a === null ? b === null ? 0 : 1 : b === null ? -1 : b - a;
 const inScope = (p, group) => group === undefined || p.groups.includes(group);
+// New v1 collectors publish stable scope flags. Also recognize explicit legacy v1
+// omissions, so a newer view cannot silently present old partial data as complete.
+const processScopeComplete = (s, ps) => ps.length > 0 &&
+    !s.issues.some(x => x === 'process_scope_partial' || x === 'process_scope_work_limit' || x === 'process_snapshot_limit' ||
+        x.startsWith('snapshot:') || x.startsWith('process_snapshot:') || x.startsWith('descendant_')) &&
+    ps.every(p => p.created_100ns !== null && !p.issues.includes('process_snapshot_missing'));
+const threadScopePartial = (s, ps) => s.issues.some(x => x === 'thread_scope_partial' || x === 'thread_snapshot_limit' || x.startsWith('thread_snapshot:')) ||
+    ps.some(p => (p.issues.includes('threads:work_limit') || p.issues.includes('threads:snapshot_missing')) || p.threads.some(t => t.created_100ns === null));
 export function processRows(s, o = {}) {
     const key = pctKey(o.cpuBasis);
     return s.processes.filter(p => inScope(p, o.group) && matches([p.pid, p.name, ...p.groups], o.search)).sort((a, b) => {
@@ -78,8 +86,12 @@ const sum = (arr) => arr.length && arr.every(n => n !== null) ? arr.reduce((a, b
 /** Same-name grouping never crosses processes. Unknown names are deliberately not grouped. */
 export function threadSummary(s, o = {}) {
     const rows = [], threshold = number(o.idleThreshold ?? 0.1), machineThreshold = number(o.idleMachineThreshold ?? 0.05);
+    const ps = s.processes.filter(p => inScope(p, o.group));
+    // These counts are observed, before search/idle filtering, not guaranteed system totals.
+    const threadsCollected = o.threadsCollected ?? ps.some(p => p.threads.length > 0);
+    const scopeComplete = threadsCollected && processScopeComplete(s, ps) && !threadScopePartial(s, ps);
     let totalCount = 0, hiddenIdleCount = 0;
-    for (const p of s.processes.filter(p => inScope(p, o.group))) {
+    for (const p of ps) {
         const pools = new Map();
         for (const t of p.threads) {
             totalCount++;
@@ -106,7 +118,7 @@ export function threadSummary(s, o = {}) {
         }
     }
     rows.sort((a, b) => desc(a.cpuPercent, b.cpuPercent) || a.pid - b.pid || a.tids[0] - b.tids[0]);
-    return { rows, totalCount, hiddenIdleCount };
+    return { rows, totalCount, hiddenIdleCount, scopeComplete };
 }
 export function threadRows(s, o = {}) { return threadSummary(s, o).rows; }
 export function directoryRows(s) {
@@ -115,7 +127,7 @@ export function directoryRows(s) {
 export function formatPercent(value, digits = 1) {
     return value === null ? '\u2014' : value.toFixed(digits) + '%';
 }
-export function formatBytes(value) {
+function byteLabel(value, lowerBound = false) {
     if (value === null)
         return '\u2014';
     let n = number(value), i = 0;
@@ -124,29 +136,39 @@ export function formatBytes(value) {
         n /= 1024;
         i++;
     }
+    if (lowerBound && i > 0) {
+        const tenths = Math.floor(n * 10);
+        // Correct a floating-point rounding-up at a decimal boundary, if any.
+        n = tenths / 10 > n ? (tenths - 1) / 10 : tenths / 10;
+    }
     return (i === 0 ? String(n) : n.toFixed(1)) + ' ' + units[i];
 }
+export function formatBytes(value) { return byteLabel(value); }
 export function directorySize(d) {
-    return d.bytes === null ? '\u2014' : (d.partial ? '\u2265 ' : '') + formatBytes(d.bytes);
+    return d.bytes === null ? '\u2014' : (d.partial ? '\u2265 ' : '') + byteLabel(d.bytes, d.partial);
 }
 export function hostUsedMemory(s) {
     const { memory_total_bytes: t, memory_available_bytes: a } = s.host;
     return t === null || a === null || a > t ? null : t - a;
 }
+/** Scope completeness describes member coverage, not availability of every metric.
+ * Counts are observed; partial scopes do not expose deceptively complete totals. */
 export function groupUsage(s, group) {
-    const ps = processRows(s, { group });
-    return { processCount: ps.length, cpuSinglePercent: sum(ps.map(p => p.cpu_single_percent)), cpuMachinePercent: sum(ps.map(p => p.cpu_machine_percent)),
-        summedRssBytes: sum(ps.map(p => p.rss_bytes)), summedUssBytes: sum(ps.map(p => p.uss_bytes)) };
+    const ps = s.processes.filter(p => inScope(p, group)), scopeComplete = processScopeComplete(s, ps);
+    return { processCount: ps.length, scopeComplete, cpuSinglePercent: scopeComplete ? sum(ps.map(p => p.cpu_single_percent)) : null,
+        cpuMachinePercent: scopeComplete ? sum(ps.map(p => p.cpu_machine_percent)) : null,
+        summedRssBytes: scopeComplete ? sum(ps.map(p => p.rss_bytes)) : null,
+        summedUssBytes: scopeComplete ? sum(ps.map(p => p.uss_bytes)) : null };
 }
 export const RANGE_MS = Object.freeze({ '1h': 3600000, '24h': 86400000, '7d': 604800000 });
-/** Unsorted samples accepted; last duplicate timestamp wins. Long gaps get a null break, never a fabricated value. */
+/** Unsorted samples accepted; last collected duplicate timestamp wins. Long gaps get a null break, never a fabricated value. */
 export function chartSeries(samples, o) {
     if (!Number.isFinite(o.maxGapMs) || o.maxGapMs <= 0)
         throw new RangeError('maxGapMs must be positive');
     const end = o.endMs ?? samples.reduce((max, s) => Math.max(max, s.timestamp_ms), 0);
     const start = end - RANGE_MS[o.range], byTime = new Map();
     for (const s of samples)
-        if (s.timestamp_ms >= start && s.timestamp_ms <= end)
+        if (s.timestamp_ms >= start && s.timestamp_ms <= end && (o.isCollected === undefined || o.isCollected(s)))
             byTime.set(s.timestamp_ms, s);
     const points = [];
     let previous;
@@ -160,18 +182,31 @@ export function chartSeries(samples, o) {
 }
 export const STEP_MS = Object.freeze({ '1h': 15000, '24h': 180000, '7d': 1200000 });
 /** Peak-preserving downsampling. Each contiguous, non-null bucket uses its latest actual timestamp.
- * Explicit missing measurements remain null. No interpolation across missing buckets. */
+ * Actual missing measurements and gaps remain line breaks; consecutive nulls collapse to their boundaries.
+ * An explicitly supplied cadence defines gaps greater than 2.5 times that cadence, not the bucket size. */
 export function trendSeries(samples, o) {
-    const step = STEP_MS[o.range], input = chartSeries(samples, { ...o, maxGapMs: step * 2.5 }), out = [];
-    let active = null, bucket = null;
+    const step = STEP_MS[o.range], interval = o.sampleIntervalMs ?? step;
+    if (!Number.isFinite(interval) || interval <= 0)
+        throw new RangeError('sampleIntervalMs must be positive and finite');
+    const input = chartSeries(samples, { ...o, maxGapMs: interval * 2.5 }), out = [];
+    let active = null, bucket = null, firstNull = null, lastNull = null;
     const flush = () => { if (active !== null)
         out.push(active); active = null; bucket = null; };
+    const flushNulls = () => {
+        if (firstNull !== null)
+            out.push(firstNull);
+        if (lastNull !== null && lastNull !== firstNull)
+            out.push(lastNull);
+        firstNull = lastNull = null;
+    };
     for (const p of input) {
         if (p.y === null) {
             flush();
-            out.push(p);
+            firstNull ??= p;
+            lastNull = p;
             continue;
         }
+        flushNulls();
         const k = Math.floor(p.x / step);
         if (bucket !== k)
             flush();
@@ -179,5 +214,6 @@ export function trendSeries(samples, o) {
         bucket = k;
     }
     flush();
+    flushNulls();
     return out;
 }

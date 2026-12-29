@@ -58,9 +58,12 @@ impl Collector {
         }
     }
     pub fn configure(&mut self, cfg: &Config) {
+        // An explicit configure rebinds every root PID to its current
+        // creation time (or records its failure), including existing PIDs.
+        // CPU baselines belong to identities, not group names: the next
+        // sample can safely reuse matching identities from the prior sample.
+        // Newly bound/recycled identities will warm up; host CPU is independent.
         self.roots.clear();
-        self.prev.clear();
-        self.host_prev = None;
         for g in &cfg.groups {
             for &pid in &g.pids {
                 self.roots
@@ -77,9 +80,12 @@ impl Collector {
             .unwrap_or_default()
             .as_millis() as u64;
         let mut problems = vec![];
+        let mut process_scope_partial = false;
+        let mut thread_scope_partial = false;
         let mut hissues = vec![];
         let mut next = Baselines::new();
         let host_cpu = if cores > 64 {
+            self.host_prev = None;
             hissues.push("host_cpu:processor_groups_unsupported".into());
             None
         } else {
@@ -112,6 +118,7 @@ impl Collector {
         if !self.roots.is_empty() {
             match native::snapshot(thr) {
                 Err(e) => {
+                    process_scope_partial = true;
                     problems.push(e.clone());
                     let mut all: BTreeMap<u32, Vec<String>> = BTreeMap::new();
                     for g in &cfg.groups {
@@ -124,6 +131,12 @@ impl Collector {
                     }
                 }
                 Ok(snap) => {
+                    process_scope_partial |= snap
+                        .issues
+                        .iter()
+                        .any(|i| i.starts_with("process_snapshot"));
+                    thread_scope_partial |=
+                        snap.issues.iter().any(|i| i.starts_with("thread_snapshot"));
                     problems.extend(snap.issues);
                     let procs: HashMap<u32, Proc> =
                         snap.procs.into_iter().map(|p| (p.pid, p)).collect();
@@ -194,25 +207,34 @@ impl Collector {
                                         }
                                         q.push_back(kid)
                                     }
-                                    Ok(_) => problems.push(format!(
-                                        "descendant_{kid}:snapshot_generation_changed"
-                                    )),
-                                    Err(e) => problems.push(format!("descendant_{kid}:{e}")),
+                                    Ok(_) => {
+                                        process_scope_partial = true;
+                                        problems.push(format!(
+                                            "descendant_{kid}:snapshot_generation_changed"
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        process_scope_partial = true;
+                                        problems.push(format!("descendant_{kid}:{e}"));
+                                    }
                                 }
                             }
                         }
                     }
                     if bounded {
+                        process_scope_partial = true;
                         problems.push("process_scope_work_limit".into())
                     }
                     let page = native::page_size();
                     let mut thread_count = 0;
                     for (pid, gs) in groups {
                         let Some(open) = observed.get(&pid) else {
+                            process_scope_partial = true;
                             continue;
                         };
                         let (h, created, t, at) = match open {
                             Err(e) => {
+                                process_scope_partial = true;
                                 rows.push(unavailable(pid, &gs, e));
                                 continue;
                             }
@@ -226,6 +248,7 @@ impl Collector {
                         }
                         let info = procs.get(&pid);
                         if info.is_none() {
+                            process_scope_partial = true;
                             pi.push("process_snapshot_missing".into())
                         }
                         let mut rss = None;
@@ -259,15 +282,36 @@ impl Collector {
                         let mut ts = vec![];
                         if thr {
                             let ids = tids.remove(&pid).unwrap_or_default();
+                            if ids.is_empty() {
+                                thread_scope_partial = true;
+                                pi.push("threads:snapshot_missing".into());
+                            }
                             for tid in ids {
                                 if thread_count >= THREAD_CAP || start.elapsed() > MAX_WORK {
+                                    thread_scope_partial = true;
                                     pi.push("threads:work_limit".into());
                                     break;
                                 }
                                 thread_count += 1;
-                                let result=native::thread(pid,tid).and_then(|th|{let (c,t)=native::times(&th,true)?;if !snapshot_generation(*created,c,snap.cutoff_100ns){return Err("thread:snapshot_generation_changed".into())}
- let (one,machine)=rates((pid,Some(tid),c),t,Instant::now(),cores,&self.prev,&mut next);let n=native::thread_name(&th);
- Ok(json!({"tid":tid,"name":n,"created_100ns":c.to_string(),"cpu_time_ms":t/10000,"cpu_single_percent":one,"cpu_machine_percent":machine,"issues":if one.is_some(){vec![]}else{vec!["cpu:warmup"]}}))});
+                                let result = native::thread(pid, tid).and_then(|th| {
+                                    let (c, t) = native::times(&th, true)?;
+                                    if !snapshot_generation(*created, c, snap.cutoff_100ns) {
+                                        return Err("thread:snapshot_generation_changed".into());
+                                    }
+                                    let (one, machine) = rates(
+                                        (pid, Some(tid), c),
+                                        t,
+                                        Instant::now(),
+                                        cores,
+                                        &self.prev,
+                                        &mut next,
+                                    );
+                                    let n = native::thread_name(&th);
+                                    Ok(json!({"tid":tid,"name":n,"created_100ns":c.to_string(),"cpu_time_ms":t/10000,"cpu_single_percent":one,"cpu_machine_percent":machine,"issues":if one.is_some(){vec![]}else{vec!["cpu:warmup"]}}))
+                                });
+                                if result.is_err() {
+                                    thread_scope_partial = true;
+                                }
                                 ts.push(result.unwrap_or_else(|e|json!({"tid":tid,"name":null,"created_100ns":null,"cpu_time_ms":null,"cpu_single_percent":null,"cpu_machine_percent":null,"issues":[e]})));
                             }
                             ts.sort_by_key(|v| v["tid"].as_u64());
@@ -276,6 +320,15 @@ impl Collector {
                     }
                 }
             }
+        }
+        // Keep both stable top-level completeness markers and granular
+        // issues. A consumer must not present sums over omitted processes
+        // or threads as complete totals. Threads not requested are not errors.
+        if process_scope_partial {
+            problems.push("process_scope_partial".into());
+        }
+        if thr && (process_scope_partial || thread_scope_partial) {
+            problems.push("thread_scope_partial".into());
         }
         self.prev = next;
         json!({"timestamp_ms":timestamp,"logical_cores":cores,"host":host,"processes":rows,"issues":problems})
@@ -388,5 +441,84 @@ mod live_scope_tests {
         assert!(p["rss_bytes"].is_null());
         assert!(p["cpu_machine_percent"].is_null());
         assert!(!p["issues"].as_array().unwrap().is_empty());
+        let issues = a["issues"].as_array().unwrap();
+        assert!(issues.contains(&json!("process_scope_partial")));
+        assert!(issues.contains(&json!("thread_scope_partial")));
+        let b = c.sample(&cfg, false);
+        assert!(b["issues"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("process_scope_partial")));
+        assert!(!b["issues"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("thread_scope_partial")));
+    }
+    #[test]
+    fn reconfigure_preserves_live_identity_and_host_baseline() {
+        let pid = std::process::id();
+        let mut cfg = Config {
+            groups: vec![Group {
+                name: "before".into(),
+                pids: vec![pid],
+                include_descendants: false,
+            }],
+            directories: vec![],
+        };
+        let mut c = Collector::new();
+        c.configure(&cfg);
+        let a = c.sample(&cfg, true);
+        assert!(a["processes"][0]["cpu_single_percent"].is_null());
+        let created = a["processes"][0]["created_100ns"].clone();
+        let prev_host = c.host_prev;
+        let prev = c.prev.clone();
+        assert!(!prev.is_empty());
+        cfg.groups[0].name = "after".into();
+        c.configure(&cfg);
+        assert_eq!(c.host_prev, prev_host);
+        assert_eq!(c.prev, prev);
+        std::thread::sleep(Duration::from_millis(50));
+        let b = c.sample(&cfg, true);
+        let row = &b["processes"][0];
+        assert_eq!(row["groups"], json!(["after"]));
+        assert_eq!(row["created_100ns"], created);
+        assert!(row["cpu_single_percent"].is_number());
+        assert!(row["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["cpu_single_percent"].is_number()));
+        if native::cores() <= 64 && prev_host.is_some() {
+            assert!(b["host"]["cpu_percent"].is_number());
+        }
+    }
+    #[test]
+    fn explicit_reconfigure_rebinds_root_without_reusing_stale_identity() {
+        let pid = std::process::id();
+        let cfg = Config {
+            groups: vec![Group {
+                name: "self".into(),
+                pids: vec![pid],
+                include_descendants: false,
+            }],
+            directories: vec![],
+        };
+        let mut c = Collector::new();
+        c.configure(&cfg);
+        let actual = *c.roots.get(&pid).unwrap().as_ref().unwrap();
+        let stale = actual - 1;
+        // Simulate a previously pinned, recycled PID; no need to race
+        // Windows PID reuse in the test itself.
+        c.roots.insert(pid, Ok(stale));
+        let now = Instant::now();
+        c.prev.insert((pid, None, stale), (now, 0));
+        let old = c.sample(&cfg, false);
+        assert_eq!(old["processes"][0]["issues"], json!(["root_pid_reused"]));
+        c.prev.insert((pid, None, stale), (now, 0));
+        c.configure(&cfg);
+        assert_eq!(*c.roots.get(&pid).unwrap().as_ref().unwrap(), actual);
+        let new = c.sample(&cfg, false);
+        assert_eq!(new["processes"][0]["created_100ns"], actual.to_string());
+        assert!(new["processes"][0]["cpu_single_percent"].is_null());
     }
 }

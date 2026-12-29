@@ -10,7 +10,18 @@ use std::{
 
 const ENTRY_BUDGET: usize = 20_000;
 const TIME_BUDGET: Duration = Duration::from_millis(250);
-const DEPTH_BUDGET: usize = 64;
+/// Bound the number of ancestor handles held for a configured absolute path.
+const CONFIG_ROOT_COMPONENT_BUDGET: usize = 64;
+/// Bound the traversal stack independently; the selected directory is level one.
+const SCAN_LEVEL_BUDGET: usize = 64;
+const INVALID_PATH: &str =
+    "invalid directory name or path; supply an absolute local project directory";
+
+#[derive(Debug, Clone, Copy)]
+enum PathCheckError {
+    Unavailable,
+    TooDeep,
+}
 
 fn refused() -> io::Error {
     io::Error::new(
@@ -40,9 +51,7 @@ mod platform {
     pub fn is_link(m: &fs::Metadata) -> bool {
         m.file_attributes() & 0x400 != 0
     }
-    fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain([0]).collect()
-    }
+
     pub fn local(path: &Path) -> bool {
         let Some(Component::Prefix(p)) = path.components().next() else {
             return false;
@@ -94,7 +103,15 @@ mod platform {
         Ok(f)
     }
     pub fn volume(path: &Path) -> Option<(u64, u64)> {
-        let p = wide(path);
+        // Only checked()'s normalized, validated DOS-drive path reaches this
+        // function. The held ancestor guards exclude junctions/mount points.
+        // Add the long-path prefix internally for Win32; never accept it from
+        // configuration or use it to resolve an unchecked path.
+        let p: Vec<u16> = r"\\?\"
+            .encode_utf16()
+            .chain(path.as_os_str().encode_wide())
+            .chain([0])
+            .collect();
         let (mut available, mut total) = (0u64, 0u64);
         let ok = unsafe {
             GetDiskFreeSpaceExW(p.as_ptr(), &mut available, &mut total, std::ptr::null_mut())
@@ -127,7 +144,7 @@ mod platform {
     }
 }
 
-fn checked(path: &str) -> io::Result<(PathBuf, Vec<fs::File>)> {
+fn checked(path: &str) -> Result<(PathBuf, Vec<fs::File>), PathCheckError> {
     let p = Path::new(path);
     if path.chars().any(char::is_control)
         || !p.is_absolute()
@@ -135,7 +152,7 @@ fn checked(path: &str) -> io::Result<(PathBuf, Vec<fs::File>)> {
         || path.starts_with(r"\\")
         || path.split(['/', '\\']).any(|s| s == "." || s == "..")
     {
-        return Err(refused());
+        return Err(PathCheckError::Unavailable);
     }
     let mut normalized = PathBuf::new();
     let mut count = 0;
@@ -145,25 +162,33 @@ fn checked(path: &str) -> io::Result<(PathBuf, Vec<fs::File>)> {
             Component::Normal(part) if part.to_str().is_some_and(platform::safe_part) => {
                 count += 1;
             }
-            _ => return Err(refused()),
+            _ => return Err(PathCheckError::Unavailable),
         }
         normalized.push(c.as_os_str());
     }
-    if count == 0 || count > DEPTH_BUDGET || !platform::local(&normalized) {
-        return Err(refused());
+    if count > CONFIG_ROOT_COMPONENT_BUDGET {
+        return Err(PathCheckError::TooDeep);
+    }
+    if count == 0 || !platform::local(&normalized) {
+        return Err(PathCheckError::Unavailable);
     }
     let chain: Vec<_> = normalized.ancestors().collect();
     let guards = chain
         .into_iter()
         .rev()
         .map(platform::guard)
-        .collect::<io::Result<Vec<_>>>()?;
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|_| PathCheckError::Unavailable)?;
     Ok((normalized, guards))
 }
 
-/// Configuration accepts existing absolute local directories only, never a drive root.
-pub fn valid_path(path: &str) -> bool {
-    checked(path).is_ok()
+/// Existing absolute local directories only, never a drive root. Report an
+/// explicit configured-path depth error without exposing system error details.
+pub fn validate_path(path: &str) -> Result<(), &'static str> {
+    checked(path).map(|_| ()).map_err(|e| match e {
+        PathCheckError::Unavailable => INVALID_PATH,
+        PathCheckError::TooDeep => "configured directory exceeds 64 path components",
+    })
 }
 
 struct Frame {
@@ -241,7 +266,7 @@ fn measure(name: &str, path: &str, limit: usize, timeout: Duration) -> Value {
                 break;
             }
         } else if meta.is_dir() {
-            if stack.len() >= DEPTH_BUDGET {
+            if stack.len() >= SCAN_LEVEL_BUDGET {
                 issues.insert("depth_limit");
                 partial = true;
                 continue;
@@ -286,6 +311,129 @@ mod tests {
         fs::create_dir(&p).unwrap();
         p
     }
+    /// Tracks only synthetic paths this test successfully creates, removing
+    /// them in reverse order even if an assertion fails.
+    struct TreeFixture {
+        dirs: Vec<PathBuf>,
+        files: Vec<PathBuf>,
+    }
+    impl TreeFixture {
+        fn new() -> Self {
+            Self {
+                dirs: vec![fixture()],
+                files: Vec::new(),
+            }
+        }
+        fn deepest(&self) -> &Path {
+            self.dirs.last().unwrap()
+        }
+        fn push_dir(&mut self, part: &str) {
+            let next = self.deepest().join(part);
+            fs::create_dir(&next).unwrap();
+            self.dirs.push(next);
+        }
+        fn write(&mut self, name: &str, data: &[u8]) {
+            let path = self.deepest().join(name);
+            fs::write(&path, data).unwrap();
+            self.files.push(path);
+        }
+    }
+    impl Drop for TreeFixture {
+        fn drop(&mut self) {
+            for file in self.files.iter().rev() {
+                let _ = fs::remove_file(file);
+            }
+            for dir in self.dirs.iter().rev() {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn long_valid_root_retains_volume_metrics() {
+        use std::os::windows::ffi::OsStrExt;
+
+        let mut tree = TreeFixture::new();
+        let short = measure(
+            "test",
+            tree.deepest().to_str().unwrap(),
+            100,
+            Duration::from_secs(10),
+        );
+        while tree.deepest().as_os_str().encode_wide().count() <= 300 {
+            tree.push_dir("ordinary-directory-for-long-path-volume-regression");
+        }
+        tree.write("entry", b"123");
+        let path = tree.deepest().to_str().unwrap();
+        assert!(validate_path(path).is_ok());
+        // Only an ordinary configured path is allowed; the Win32 prefix is
+        // introduced internally after validation.
+        assert!(validate_path(&format!(r"\\?\{path}")).is_err());
+        let long = measure("test", path, 100, Duration::from_secs(10));
+        assert_eq!(long["bytes"], 3);
+        assert_eq!(long["files"], 1);
+        assert_eq!(long["partial"], false);
+        assert!(short["volume_total_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(long["volume_total_bytes"], short["volume_total_bytes"]);
+        assert!(long["volume_available_bytes"].as_u64().is_some());
+        assert!(!long["issues"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("volume_unavailable")));
+    }
+    #[test]
+    fn configured_path_depth_is_independent_of_scan_depth() {
+        let mut tree = TreeFixture::new();
+        let initial_components = tree
+            .deepest()
+            .components()
+            .filter(|c| matches!(c, Component::Normal(_)))
+            .count();
+        assert!(initial_components < CONFIG_ROOT_COMPONENT_BUDGET);
+        for _ in initial_components..CONFIG_ROOT_COMPONENT_BUDGET {
+            tree.push_dir("d");
+        }
+        let max_root = tree.deepest().to_path_buf();
+        assert!(validate_path(max_root.to_str().unwrap()).is_ok());
+        tree.push_dir("d");
+        let too_deep = tree.deepest().to_str().unwrap();
+        assert_eq!(
+            validate_path(too_deep),
+            Err("configured directory exceeds 64 path components")
+        );
+        // A valid root at the configuration limit must still be able to scan
+        // descendants beyond that absolute path depth.
+        tree.write("entry", b"123");
+        let result = measure(
+            "test",
+            max_root.to_str().unwrap(),
+            100,
+            Duration::from_secs(10),
+        );
+        assert_eq!(result["bytes"], 3);
+        assert_eq!(result["files"], 1);
+        assert_eq!(result["partial"], false);
+    }
+    #[test]
+    fn scan_depth_budget_counts_root_as_first_level() {
+        let mut tree = TreeFixture::new();
+        let root = tree.deepest().to_path_buf();
+        for _ in 1..SCAN_LEVEL_BUDGET {
+            tree.push_dir("d");
+        }
+        tree.write("last-counted", b"123");
+        tree.push_dir("d");
+        tree.write("not-counted", b"12345");
+
+        let result = measure("test", root.to_str().unwrap(), 200, Duration::from_secs(10));
+        assert_eq!(result["bytes"], 3);
+        assert_eq!(result["files"], 1);
+        assert_eq!(result["partial"], true);
+        assert!(result["issues"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("depth_limit")));
+    }
     #[test]
     fn rejects_unsafe_paths_before_walking() {
         for p in [
@@ -300,14 +448,14 @@ mod tests {
             r"C:\x\..\y",
             "a\0b",
         ] {
-            assert!(!valid_path(p), "{p:?}");
+            assert!(validate_path(p).is_err(), "{p:?}");
         }
     }
     #[test]
     fn real_sizes_empty_unavailable_budget() {
         let p = fixture();
         let s = p.to_str().unwrap();
-        assert!(valid_path(s));
+        assert!(validate_path(s).is_ok());
         let empty = collect("test", s);
         assert_eq!(empty["bytes"], 0);
         assert_eq!(empty["files"], 0);
@@ -366,8 +514,8 @@ mod tests {
             .env("AHM_TEST_LINK",&link).env("AHM_TEST_TARGET",&outside).status().unwrap();
         assert!(status.success(), "failed to create junction fixture");
         let result = collect("test", root.to_str().unwrap());
-        let link_valid = valid_path(link.to_str().unwrap());
-        let child_valid = valid_path(link.join("nested").to_str().unwrap());
+        let link_valid = validate_path(link.to_str().unwrap()).is_ok();
+        let child_valid = validate_path(link.join("nested").to_str().unwrap()).is_ok();
         fs::remove_dir(&link).unwrap();
         fs::remove_file(root.join("inside")).unwrap();
         fs::remove_dir(root).unwrap();

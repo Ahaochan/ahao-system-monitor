@@ -16,19 +16,31 @@
 | `src/` | Rust 采集器实现；接入已有 EXE 时不需要复制此目录 |
 | `scripts/`、`docs/` | 本地构建与验收工具；协议、接入和验收文档 |
 
-仓库布局 v0.1.1 将原 `clients/` 更名为 `sdk/`，原 `frontend/` 移为 `sdk/view/`。按仓库路径引用的宿主应更新导入或拷贝路径；已经部署且没有切换版本的宿主无需调整。EXE、stdio v1 协议、Python/Node API 和展示包导出不变。
+仓库布局 v0.1.1 将原 `clients/` 更名为 `sdk/`，原 `frontend/` 移为 `sdk/view/`。按仓库路径引用的宿主应更新导入或拷贝路径；已经部署且没有切换版本的宿主无需调整。v0.1.1 当时只调整布局，EXE、stdio v1 协议、Python/Node API 和展示包导出不变。自 v0.1.2 起 Rust 与展示包版本统一，协议仍为 v1。
 
 ## 五分钟验证
 
-在 **Windows** 的仓库根目录构建（需要 Rust、Cargo 和已配置的 Windows 链接工具链）：
+已发布版本不要求 Rust、Cargo 或 TypeScript；只需对应语言运行环境与发布 EXE。在 **Windows** 仓库根目录：
 
 ```powershell
-cargo test --locked
-cargo build --release --locked
-$exe = (Resolve-Path '.\target\release\ahao-system-monitor.exe').Path
+$exe = (Resolve-Path '.\dist\ahao-system-monitor.exe').Path
 ```
 
-也可直接运行仓库自带的 `scripts/build-windows.ps1`：它先测试，再构建 release，将本地可分发 EXE 放在 `dist/ahao-system-monitor.exe` 并输出 SHA-256。可选 `-Offline` 要求 Cargo 缓存已备齐；不会自动安装工具链。
+从源码构建发布时，准备 Rust/Cargo、Windows 链接工具链、Python 3.11+、Node.js（本机验证 v24）及 PATH 上可调用的 `tsc.cmd` 或 `tsc.exe`（本机验证 TypeScript 5.7.3）；不自动下载工具链或安装包。运行：
+
+```powershell
+.\scripts\build-windows.ps1
+```
+
+脚本先执行 Rust 测试及锁定依赖的 release 构建，以 Cargo 真实输出的 EXE 作为候选；再执行两种 SDK 和展示 SDK 测试，独立重编 TypeScript 并逐字节核对随库交付的 JS 与声明，通过候选 EXE 的真实 SDK 接入和受控指标验证后，才替换 `dist/ahao-system-monitor.exe` 并给出 SHA-256。测试失败或旧 EXE 正被占用时保留现有版本，不终止业务进程。仅做开发检查可单独运行 `cargo test --locked`，不能将其当作发布验收。
+
+可选 `-Offline` 要求 Cargo 缓存已备齐；非 PATH 工具链使用 `-RustBin`、`-CargoHome`、`-DllTool`，需要指定 Python 则使用 `-PythonExe`。发布时可加 `-Soak`（默认 600 秒、2 秒间隔；`-SoakSeconds` 和 `-SoakIntervalSeconds` 可调整）在替换发行文件前做持续采样验收；正常快速构建不运行长测。独立长测入口：
+
+```powershell
+python -B scripts/soak_metrics.py $exe --duration 600 --interval 2
+```
+
+持续采样只访问测试进程及其临时目录。可选使用既有 psutil 测量 RSS、句柄数、CPU 和延迟趋势；未安装 psutil 可以验证功能和时序，但不能声称资源增长检查通过。短测也不代表长期稳定。
 
 选用与宿主相同的语言跑通一个真实子进程（Python 3.11+；Node 示例按 Icarus 的 Node 24 环境使用）。客户端只用标准库；故障、超时与重启语义见[客户端文档](sdk/README.md)：
 
@@ -52,4 +64,4 @@ $exe = (Resolve-Path '.\target\release\ahao-system-monitor.exe').Path
 
 ## 本机验收
 
-查看[当前目录布局验收](docs/acceptance-v0.1.1.md)和 [v0.1.0 指标对照](docs/acceptance-v0.1.0.md)。两份记录均不代表已接入业务项目。
+查看[当前 v0.1.2 验收](docs/acceptance-v0.1.2.md)、[v0.1.1 目录布局验收](docs/acceptance-v0.1.1.md)和 [v0.1.0 指标对照](docs/acceptance-v0.1.0.md)。验收记录均不代表已接入业务项目。

@@ -9,6 +9,7 @@ mod win;
 #[cfg(not(windows))]
 compile_error!("This version of ahao-system-monitor requires Windows 10+.");
 const MAX_LINE: usize = 65536;
+const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 #[derive(Debug, Default, Clone)]
 struct Group {
     name: String,
@@ -120,11 +121,12 @@ impl Config {
         }
         names.clear();
         for d in &self.directories {
-            if !good_name(&d.name) || !names.insert(&d.name) || !disk::valid_path(&d.path) {
+            if !good_name(&d.name) || !names.insert(&d.name) {
                 return Err(
                     "invalid directory name or path; supply an absolute local project directory",
                 );
             }
+            disk::validate_path(&d.path)?;
         }
         Ok(())
     }
@@ -222,6 +224,8 @@ impl App {
     }
 }
 // Always drain a malformed/oversized line, so the next request is still framed correctly.
+// Keep one spare byte for the optional CR in a CRLF delimiter. A final complete
+// JSON request at EOF is also accepted, with no delimiter to subtract.
 fn line<R: BufRead>(r: &mut R, b: &mut Vec<u8>) -> io::Result<Option<bool>> {
     b.clear();
     let mut long = false;
@@ -229,13 +233,13 @@ fn line<R: BufRead>(r: &mut R, b: &mut Vec<u8>) -> io::Result<Option<bool>> {
     loop {
         let s = r.fill_buf()?;
         if s.is_empty() {
-            return Ok(seen.then_some(!long));
+            return Ok(seen.then_some(!long && b.len() <= MAX_LINE));
         }
         let end = s.iter().position(|x| *x == b'\n');
         let n = end.unwrap_or(s.len());
         seen = true;
         if !long {
-            if b.len() + n > MAX_LINE {
+            if n > MAX_LINE + 1 - b.len() {
                 long = true;
                 b.clear()
             } else {
@@ -244,10 +248,137 @@ fn line<R: BufRead>(r: &mut R, b: &mut Vec<u8>) -> io::Result<Option<bool>> {
         }
         r.consume(n + usize::from(end.is_some()));
         if end.is_some() {
-            return Ok(Some(!long));
+            if !long && b.last() == Some(&b'\r') {
+                b.pop();
+            }
+            return Ok(Some(!long && b.len() <= MAX_LINE));
         }
     }
 }
+
+// Never write part of an oversized JSON message to stdout. This writer stops
+// encoding at the byte budget rather than allocating an unbounded wire buffer.
+struct CappedBytes {
+    bytes: Vec<u8>,
+    limit: usize,
+    overflowed: bool,
+}
+impl Write for CappedBytes {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        if b.len() > self.limit - self.bytes.len() {
+            self.overflowed = true;
+            return Err(io::Error::other("response byte budget exceeded"));
+        }
+        self.bytes.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+fn bounded_json(v: &Value, limit: usize) -> serde_json::Result<Option<Vec<u8>>> {
+    let mut w = CappedBytes {
+        bytes: vec![],
+        limit,
+        overflowed: false,
+    };
+    match serde_json::to_writer(&mut w, v) {
+        Ok(()) => Ok(Some(w.bytes)),
+        Err(_) if w.overflowed => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+fn add_issue(issues: &mut Vec<Value>, issue: &str) -> bool {
+    if issues.iter().any(|v| v.as_str() == Some(issue)) {
+        return false;
+    }
+    issues.push(json!(issue));
+    true
+}
+
+// Prefer preserving every process and all host/directory metrics over optional
+// thread detail. Budget for worst-case omission markers first, then put back
+// complete thread objects in original order using their actual encoded sizes.
+// This is a linear pass, not repeated serialization of a growing response.
+fn trim_thread_rows(v: &mut Value, limit: usize) -> serde_json::Result<bool> {
+    let Some(data) = v.get_mut("data") else {
+        return Ok(false);
+    };
+    let Some(rows) = data.get_mut("processes").and_then(Value::as_array_mut) else {
+        return Ok(false);
+    };
+    let mut saved = Vec::with_capacity(rows.len());
+    for p in rows {
+        let Some(threads) = p.get_mut("threads").and_then(Value::as_array_mut) else {
+            return Ok(false);
+        };
+        let threads = std::mem::take(threads);
+        let Some(issues) = p.get_mut("issues").and_then(Value::as_array_mut) else {
+            return Ok(false);
+        };
+        let added = !threads.is_empty() && add_issue(issues, "threads:response_budget");
+        saved.push((threads, added));
+    }
+    if saved.iter().all(|(threads, _)| threads.is_empty()) {
+        return Ok(false);
+    }
+    let Some(issues) = data.get_mut("issues").and_then(Value::as_array_mut) else {
+        return Ok(false);
+    };
+    add_issue(issues, "thread_scope_partial");
+    add_issue(issues, "threads:response_budget");
+    let Some(base) = bounded_json(v, limit)? else {
+        return Ok(false);
+    };
+    let mut remaining = limit - base.len();
+    drop(base);
+    let rows = v["data"]["processes"].as_array_mut().unwrap();
+    for (p, (threads, added)) in rows.iter_mut().zip(saved) {
+        let original_count = threads.len();
+        let kept = p["threads"].as_array_mut().unwrap();
+        for thread in threads {
+            let cost = serde_json::to_vec(&thread)?.len() + usize::from(!kept.is_empty());
+            if cost > remaining {
+                break;
+            }
+            remaining -= cost;
+            kept.push(thread);
+        }
+        if kept.len() == original_count && added {
+            // This process retained all its records. Removing our provisional
+            // marker can only reduce the final length; no need to spend it again.
+            p["issues"].as_array_mut().unwrap().pop();
+        }
+    }
+    Ok(true)
+}
+
+fn response_frame(mut v: Value, limit: usize) -> io::Result<Vec<u8>> {
+    // SDKs cap the complete wire frame including the LF terminator.
+    let budget = limit
+        .checked_sub(1)
+        .ok_or_else(|| io::Error::other("empty frame budget"))?;
+    let encoded = if let Some(bytes) = bounded_json(&v, budget)? {
+        Some(bytes)
+    } else if trim_thread_rows(&mut v, budget)? {
+        bounded_json(&v, budget)?
+    } else {
+        None
+    };
+    let mut bytes = match encoded {
+        Some(bytes) => bytes,
+        None => {
+            // Defensive fallback should the non-thread payload ever exceed the
+            // limit: preserve correlation, never emit a partial JSON document.
+            let err = json!({"v":1,"id":v.get("id"),"ok":false,"error":{"code":"response_too_large","message":"response exceeds protocol byte budget"}});
+            bounded_json(&err, budget)?
+                .ok_or_else(|| io::Error::other("error frame exceeds byte budget"))?
+        }
+    };
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
 fn serve(mut r: impl BufRead, mut w: impl Write) -> io::Result<()> {
     let mut app = App::new();
     let mut buf = vec![];
@@ -265,8 +396,7 @@ fn serve(mut r: impl BufRead, mut w: impl Write) -> io::Result<()> {
                 false,
             )
         };
-        serde_json::to_writer(&mut w, &v)?;
-        w.write_all(b"\n")?;
+        w.write_all(&response_frame(v, MAX_RESPONSE)?)?;
         w.flush()?;
         if stop {
             break;
@@ -298,6 +428,128 @@ mod tests {
             .collect();
         assert_eq!(v[0]["error"]["code"], "line_too_long");
         assert_eq!(v[1]["ok"], true);
+    }
+    fn padded_hello(size: usize) -> Vec<u8> {
+        let mut body = "{\"v\":1,\"id\":\"样\",\"op\":\"hello\"}"
+            .as_bytes()
+            .to_vec();
+        body.resize(size, b' ');
+        body
+    }
+    #[test]
+    fn request_boundary_excludes_lf_or_crlf_accepts_eof() {
+        for delimiter in [b"\n".as_slice(), b"\r\n", b""] {
+            let mut wire = padded_hello(MAX_LINE);
+            wire.extend_from_slice(delimiter);
+            let mut out = vec![];
+            // A tiny reader splits CRLF across chunks.
+            serve(io::BufReader::with_capacity(1, wire.as_slice()), &mut out).unwrap();
+            let reply: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(reply["id"], "样");
+            assert_eq!(reply["ok"], true);
+        }
+    }
+    #[test]
+    fn request_boundary_rejects_extra_content_byte() {
+        for delimiter in [b"\n".as_slice(), b"\r\n", b""] {
+            let mut wire = padded_hello(MAX_LINE + 1);
+            wire.extend_from_slice(delimiter);
+            if !delimiter.is_empty() {
+                wire.extend_from_slice(b"{\"v\":1,\"id\":\"s\",\"op\":\"shutdown\"}\n");
+            }
+            let mut out = vec![];
+            serve(io::BufReader::with_capacity(1, wire.as_slice()), &mut out).unwrap();
+            let rows: Vec<Value> = std::str::from_utf8(&out)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(rows[0]["error"]["code"], "line_too_long");
+            if !delimiter.is_empty() {
+                assert_eq!(rows[1]["ok"], true);
+            } else {
+                assert_eq!(rows.len(), 1);
+            }
+        }
+        let mut wire = padded_hello(MAX_LINE);
+        wire.push(b'\r'); // EOF without LF: CR is content, not a delimiter.
+        let mut out = vec![];
+        serve(wire.as_slice(), &mut out).unwrap();
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["error"]["code"], "line_too_long");
+    }
+    #[test]
+    fn response_exact_limit_counts_final_lf() {
+        let v = json!({"v":1,"id":"z","ok":true,"data":{"name":"汉\u{1}"}});
+        let size = serde_json::to_vec(&v).unwrap().len() + 1;
+        let frame = response_frame(v.clone(), size).unwrap();
+        assert_eq!(frame.len(), size);
+        assert_eq!(frame.last(), Some(&b'\n'));
+        assert_eq!(serde_json::from_slice::<Value>(&frame).unwrap(), v);
+    }
+    #[test]
+    fn large_response_preserves_non_thread_fields_and_marks_only_omitted_rows() {
+        // Synthetic rows, not thousands of live threads. Multi-byte names and
+        // escaped control/quote characters exercise actual JSON wire sizing.
+        let name = "汉\u{1}\"\\".repeat(256);
+        let long_threads = (1..=3500)
+            .map(|tid| json!({"tid":tid,"name":name,"issues":[],"cpu_time_ms":1}))
+            .collect::<Vec<Value>>();
+        let v = json!({"v":1,"id":"sample","ok":true,"data":{
+            "timestamp_ms":123,"logical_cores":16,
+            "host":{"memory_total_bytes":2048,"issues":[]},
+            "directories":[{"name":"logs","bytes":1234,"issues":["entry_limit"],"partial":true}],
+            "issues":["original_sample_issue"],
+            "processes":[
+                {"pid":1,"rss_bytes":101,"threads":[{"tid":5,"name":"normal","issues":[]}],"issues":["original_process_issue"]},
+                {"pid":2,"rss_bytes":102,"threads":long_threads,"issues":[]},
+                {"pid":3,"rss_bytes":103,"threads":[],"issues":["threads:work_limit"]}
+            ]
+        }});
+        assert!(bounded_json(&v, MAX_RESPONSE - 1).unwrap().is_none());
+        let expected_data = &v["data"];
+        let expected_rows = expected_data["processes"].as_array().unwrap();
+        let frame = response_frame(v.clone(), MAX_RESPONSE).unwrap();
+        assert!(frame.len() <= MAX_RESPONSE);
+        assert_eq!(frame.last(), Some(&b'\n'));
+        assert_eq!(frame.iter().filter(|&&x| x == b'\n').count(), 1);
+        let reply: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(reply["id"], "sample");
+        assert_eq!(reply["ok"], true);
+        let data = &reply["data"];
+        assert_eq!(data["host"], expected_data["host"]);
+        assert_eq!(data["directories"], expected_data["directories"]);
+        assert_eq!(data["timestamp_ms"], expected_data["timestamp_ms"]);
+        assert_eq!(data["logical_cores"], expected_data["logical_cores"]);
+        assert_eq!(
+            data["issues"],
+            json!([
+                "original_sample_issue",
+                "thread_scope_partial",
+                "threads:response_budget"
+            ])
+        );
+        let rows = data["processes"].as_array().unwrap();
+        assert_eq!(rows.len(), expected_rows.len());
+        assert_eq!(rows[0], expected_rows[0]);
+        assert_eq!(rows[2], expected_rows[2]);
+        assert_eq!(rows[1]["pid"], expected_rows[1]["pid"]);
+        assert_eq!(rows[1]["rss_bytes"], expected_rows[1]["rss_bytes"]);
+        assert_eq!(rows[1]["issues"], json!(["threads:response_budget"]));
+        let kept = rows[1]["threads"].as_array().unwrap();
+        let all = expected_rows[1]["threads"].as_array().unwrap();
+        assert!(!kept.is_empty() && kept.len() < all.len());
+        assert_eq!(kept, &all[..kept.len()]);
+    }
+    #[test]
+    fn non_thread_payload_overflow_returns_correlated_error() {
+        let v = json!({"v":1,"id":"sample","ok":true,"data":{"host":{"name":"x".repeat(1024)}}});
+        let frame = response_frame(v, 256).unwrap();
+        assert!(frame.len() <= 256);
+        let reply: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(reply["id"], "sample");
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"]["code"], "response_too_large");
     }
     #[test]
     fn invalid_does_not_replace() {

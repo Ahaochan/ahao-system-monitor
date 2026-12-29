@@ -9,6 +9,10 @@ from monitor_client import MonitorClient
 async def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: python example.py <sidecar-executable>")
+    # A Windows venv may launch the actual Python interpreter as a separate
+    # process. The smoke test needs the real host PID, not its launcher PID.
+    if os.environ.get("AHAO_MONITOR_VERIFY_HOST_PID") == "1":
+        print(f"ahao-monitor-host-pid:{os.getpid()}", file=sys.stderr, flush=True)
     async with MonitorClient(sys.argv[1]) as client:
         print(json.dumps(await client.hello(), ensure_ascii=True))
         await client.configure({"groups": [{"name": "python-host", "pids": [os.getpid()],

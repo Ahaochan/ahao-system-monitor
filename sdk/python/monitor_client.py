@@ -1,6 +1,7 @@
 """Local v1 sidecar transport. Own one instance per host application/event loop."""
 import asyncio
 import copy
+from collections.abc import Mapping
 import json
 import os
 import subprocess
@@ -32,6 +33,7 @@ class MonitorClient:
         self._seq = self._failures = 0
         self._next = 0.0
         self._closed = False
+        self._close_task = self._dispose_task = None
 
     async def __aenter__(self):
         return self
@@ -44,9 +46,10 @@ class MonitorClient:
         self._seq += 1
         rid = str(self._seq)
         raw = json.dumps({**fields, "v": 1, "id": rid, "op": op},
-                         ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n"
+                         ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
         if len(raw) > _REQUEST_LIMIT:
-            raise ValueError("request exceeds 64 KiB")
+            raise ValueError("request exceeds 64 KiB (JSON content)")
+        raw += b"\n"
         try:
             async with asyncio.timeout(self._timeout):
                 proc.stdin.write(raw)
@@ -68,16 +71,32 @@ class MonitorClient:
             raise TransportError(f"{op}: {type(exc).__name__}") from exc
 
     async def _dispose(self, graceful=False):
-        proc, self._proc = self._proc, None
-        if proc is None:
-            return
+        # Disposal outlives cancellation of any single caller. Do not spawn a
+        # replacement before the previous owned child has been reaped.
+        if self._dispose_task is None:
+            proc, self._proc = self._proc, None
+            if proc is None:
+                return
+            self._dispose_task = asyncio.create_task(self._reap(proc, graceful))
+        task = self._dispose_task
+        await asyncio.shield(task)
+        if self._dispose_task is task:
+            self._dispose_task = None
+
+    async def _reap(self, proc, graceful):
         if graceful and proc.returncode is None:
             try:
                 proc.stdin.close()
                 await asyncio.wait_for(proc.wait(), 1.0)
             except (TimeoutError, OSError):
                 pass
-        if proc.returncode is None:
+            finally:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+        elif proc.returncode is None:
             try:
                 proc.kill()
             except ProcessLookupError:
@@ -92,6 +111,8 @@ class MonitorClient:
             pass
 
     async def _request(self, op, fields):
+        if self._close_task is not None:
+            raise RuntimeError("client is closed")
         async with self._lock:
             if self._closed:
                 raise RuntimeError("client is closed")
@@ -100,6 +121,8 @@ class MonitorClient:
                 raise TransportError(f"sidecar cooling down: {remaining:.2f}s")
             fresh = False
             try:
+                if self._dispose_task is not None:
+                    await self._dispose()
                 if self._proc is not None and self._proc.returncode is not None:
                     await self._dispose()
                 if self._proc is None:
@@ -108,6 +131,9 @@ class MonitorClient:
                         stderr=asyncio.subprocess.DEVNULL, limit=_RESPONSE_LIMIT,
                         creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)),
                         self._timeout)
+                    # Correlation is per transport. Keep the first replay ID
+                    # short enough for any formerly accepted 64 KiB request.
+                    self._seq = 0
                     fresh = True
                     # A replacement config must be able to repair an invalid saved config.
                     if self._config is not None and op != "configure":
@@ -138,6 +164,10 @@ class MonitorClient:
         return await self._request("hello", {})
 
     async def configure(self, config):
+        if not isinstance(config, Mapping):
+            raise TypeError("configuration must be a mapping")
+        if any(k not in ("groups", "directories") for k in config):
+            raise ValueError("unknown configuration field; expected groups or directories")
         fields = {k: copy.deepcopy(config.get(k, [])) for k in ("groups", "directories")}
         return await self._request("configure", fields)
 
@@ -145,9 +175,14 @@ class MonitorClient:
         return await self._request("sample", {"include_disk": include_disk, "include_threads": include_threads})
 
     async def close(self):
+        # A cancelled waiter must not cancel shutdown or make repeated close()
+        # return before the original child has actually been cleaned up.
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close())
+        await asyncio.shield(self._close_task)
+
+    async def _close(self):
         async with self._lock:
-            if self._closed:
-                return
             self._closed = True
             try:
                 if self._proc is not None:

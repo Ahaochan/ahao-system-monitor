@@ -1,8 +1,9 @@
 //! Small read-only Win32 API boundary. All handles live in RAII wrappers.
 use std::{
-    ffi::c_void,
+    ffi::{c_char, c_void},
     mem::{size_of, zeroed},
     ptr::null_mut,
+    sync::OnceLock,
 };
 type H = *mut c_void;
 #[repr(C)]
@@ -103,11 +104,11 @@ extern "system" {
         k: *mut Filetime,
         u: *mut Filetime,
     ) -> i32;
-    fn GetExitCodeProcess(h: H, code: *mut u32) -> i32;
-    fn GetExitCodeThread(h: H, code: *mut u32) -> i32;
+    fn WaitForSingleObject(h: H, millis: u32) -> u32;
     fn GetSystemTimePreciseAsFileTime(out: *mut Filetime);
     fn GetProcessIdOfThread(h: H) -> u32;
-    fn GetThreadDescription(h: H, p: *mut *mut u16) -> i32;
+    fn GetModuleHandleW(name: *const u16) -> H;
+    fn GetProcAddress(module: H, name: *const c_char) -> H;
     fn LocalFree(h: H) -> H;
     fn GetSystemTimes(i: *mut Filetime, k: *mut Filetime, u: *mut Filetime) -> i32;
     fn GlobalMemoryStatusEx(m: *mut Mem) -> i32;
@@ -130,8 +131,11 @@ impl Drop for Handle {
 fn err(prefix: &str) -> String {
     format!("{prefix}:win32_{}", unsafe { GetLastError() })
 }
+// Process and thread objects become signaled when they exit, independently of their
+// exit code (259 is also a valid application-defined exit code).
+const SYNCHRONIZE: u32 = 0x0010_0000;
 pub fn open(pid: u32, mem: bool) -> Result<Handle, String> {
-    let h = unsafe { OpenProcess(if mem { 0x0410 } else { 0x1000 }, 0, pid) };
+    let h = unsafe { OpenProcess(SYNCHRONIZE | if mem { 0x0410 } else { 0x1000 }, 0, pid) };
     if h.is_null() {
         Err(err("open_process"))
     } else {
@@ -139,7 +143,7 @@ pub fn open(pid: u32, mem: bool) -> Result<Handle, String> {
     }
 }
 pub fn thread(pid: u32, tid: u32) -> Result<Handle, String> {
-    let h = unsafe { OpenThread(0x0800, 0, tid) };
+    let h = unsafe { OpenThread(SYNCHRONIZE | 0x0800, 0, tid) };
     if h.is_null() {
         return Err(err("open_thread"));
     }
@@ -161,26 +165,42 @@ pub fn times(h: &Handle, thr: bool) -> Result<(u64, u64), String> {
         if f(h.0, &mut c, &mut e, &mut k, &mut u) == 0 {
             return Err(err("times"));
         }
-        // A live object has no defined exit FILETIME. Query state separately.
-        let mut code = 0;
-        let exit = if thr {
-            GetExitCodeThread
-        } else {
-            GetExitCodeProcess
-        };
-        if exit(h.0, &mut code) == 0 {
-            return Err(err("exit_code"));
-        }
-        if code != 259 {
-            return Err("exited".into());
+        // Do not inspect the exit FILETIME of a running object or confuse
+        // STILL_ACTIVE with an application-defined exit code of 259.
+        match WaitForSingleObject(h.0, 0) {
+            258 => {}                               // WAIT_TIMEOUT: live at the check
+            0 => return Err("exited".into()),       // WAIT_OBJECT_0
+            0xffff_ffff => return Err(err("wait")), // WAIT_FAILED
+            code => return Err(format!("wait:unexpected_{code}")),
         }
         Ok((c.value(), k.value() + u.value()))
     }
 }
+type ThreadDescription = unsafe extern "system" fn(H, *mut *mut u16) -> i32;
+static THREAD_DESCRIPTION: OnceLock<Option<ThreadDescription>> = OnceLock::new();
+fn resolve_thread_description() -> Option<ThreadDescription> {
+    // Win10 1607/Server 2016 export this only via KernelBase.dll; on
+    // other builds it may be unavailable. Resolve only already-loaded
+    // system modules so absence of the optional API never prevents startup.
+    for module in ["KernelBase.dll", "kernel32.dll"] {
+        let wide: Vec<u16> = module.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let h = GetModuleHandleW(wide.as_ptr());
+            if !h.is_null() {
+                let address = GetProcAddress(h, c"GetThreadDescription".as_ptr());
+                if !address.is_null() {
+                    return Some(std::mem::transmute::<H, ThreadDescription>(address));
+                }
+            }
+        }
+    }
+    None
+}
 pub fn thread_name(h: &Handle) -> Option<String> {
+    let describe = (*THREAD_DESCRIPTION.get_or_init(resolve_thread_description))?;
     unsafe {
         let mut ptr = null_mut();
-        if GetThreadDescription(h.0, &mut ptr) < 0 || ptr.is_null() {
+        if describe(h.0, &mut ptr) < 0 || ptr.is_null() {
             return None;
         }
         let mut len = 0;
@@ -341,5 +361,66 @@ pub fn snapshot(want_threads: bool) -> Result<Snapshot, String> {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn process_exit_code_259_is_not_alive() {
+        use std::{
+            io::Read,
+            process::{Command, Stdio},
+        };
+        const CHILD: &str = "AHAO_MONITOR_TEST_EXIT_259";
+        if std::env::var_os(CHILD).is_some() {
+            // Wait for the parent to open a live handle, then exit with 259.
+            let _ = std::io::stdin().read_exact(&mut [0]);
+            std::process::exit(259);
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "win::native::tests::process_exit_code_259_is_not_alive",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let h = open(child.id(), false).unwrap();
+        assert!(times(&h, false).is_ok());
+        drop(child.stdin.take());
+        assert_eq!(child.wait().unwrap().code(), Some(259));
+        // Keep the handle after exit: the object and its exit code remain
+        // queryable, but it is no longer a live process.
+        assert_eq!(times(&h, false), Err("exited".into()));
+    }
+    #[test]
+    fn thread_exit_code_259_is_not_alive() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateThread(
+                attributes: H,
+                stack_size: usize,
+                start: unsafe extern "system" fn(H) -> u32,
+                parameter: H,
+                flags: u32,
+                tid: *mut u32,
+            ) -> H;
+        }
+        unsafe extern "system" fn exit_259(_: H) -> u32 {
+            259
+        }
+        unsafe {
+            let mut tid = 0;
+            let h = CreateThread(null_mut(), 0, exit_259, null_mut(), 0, &mut tid);
+            assert!(!h.is_null());
+            let h = Handle(h);
+            assert_eq!(WaitForSingleObject(h.0, 10_000), 0);
+            assert_eq!(times(&h, true), Err("exited".into()));
+        }
     }
 }

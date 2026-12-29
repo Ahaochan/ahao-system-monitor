@@ -23,6 +23,14 @@ for line in sys.stdin.buffer:
     if op == "configure":
         config = {k: q[k] for k in ("groups", "directories")}
     if op == "sample":
+        if mode in ("response-limit", "response-limit-plus-one"):
+            prefix = json.dumps({"v": 1, "id": q["id"], "ok": True, "data": ""},
+                                separators=(",", ":")).encode("utf-8")[:-2]
+            tail = b'"}\n'
+            size = 8 * 1024 * 1024 + (mode == "response-limit-plus-one")
+            sys.stdout.buffer.write(prefix + b"x" * (size - len(prefix) - len(tail)) + tail)
+            sys.stdout.buffer.flush()
+            continue
         if mode == "bad-id":
             q["id"] = "wrong"
         elif mode == "hang":
@@ -31,13 +39,19 @@ for line in sys.stdin.buffer:
             sys.stdout.buffer.write(b"a" * (9 * 1024 * 1024))
             sys.stdout.buffer.flush()
             continue
-        elif mode in ("crash-once", "stale-config") and not marker.exists():
+        elif mode in ("crash-once", "stale-config", "request-limit-crash-once") and not marker.exists():
             marker.write_text("crash", encoding="utf-8")
             sys.exit(32)
     data = {"op": op, "config": config, "id": q["id"], "pid": os.getpid(),
             "include_disk": q.get("include_disk"), "include_threads": q.get("include_threads")}
+    if mode in ("request-limit", "request-limit-crash-once"):
+        data["request_bytes"] = len(line) - 1
     print(json.dumps({"v": 2 if mode == "wrong-version" else 1, "id": q["id"], "ok": True, "data": data}), flush=True)
     if op == "shutdown":
+        if mode == "slow-close":
+            # Ack, then deliberately stay alive during the SDK's graceful
+            # shutdown window. The SDK must reap only this owned process.
+            time.sleep(5)
         if marker:
             marker.with_suffix(".closed").write_text("bye", encoding="utf-8")
         break

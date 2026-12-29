@@ -34,6 +34,7 @@ export class MonitorClient {
     const child = spawn(this.#exe, this.#args, { shell: false, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
     const s = { child, pending: null, dead: false, done: null };
     this.#state = s;
+    this.#seq = 0; // Correlation is per child; replay begins with the shortest ID.
     s.done = new Promise(resolve => child.once("close", () => {
       s.dead = true;
       if (s.pending) s.pending.finish(null, new TransportError("sidecar closed before replying"));
@@ -65,7 +66,7 @@ export class MonitorClient {
   #exchange(s, op, fields) {
     const id = String(++this.#seq);
     const line = Buffer.from(JSON.stringify({ ...fields, v: 1, id, op }) + "\n");
-    if (line.length > REQUEST_LIMIT) throw new RangeError("request exceeds 64 KiB");
+    if (line.length - 1 > REQUEST_LIMIT) throw new RangeError("request exceeds 64 KiB (JSON content)");
     if (s.dead) throw new TransportError("sidecar is no longer running");
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => this.#abort(s, op + ": timed out"), this.#timeout);
@@ -119,10 +120,22 @@ export class MonitorClient {
     });
   }
   hello() { return this.#request("hello", {}); }
-  configure({ groups = [], directories = [] } = {}) {
+  async configure(config = {}) {
+    if (config === null || typeof config !== "object"
+        || ![Object.prototype, null].includes(Object.getPrototypeOf(config)))
+      throw new TypeError("configuration must be an object");
+    if (Reflect.ownKeys(config).some(key => key !== "groups" && key !== "directories"))
+      throw new RangeError("unknown configuration field; expected groups or directories");
+    const { groups = [], directories = [] } = config;
     return this.#request("configure", structuredClone({ groups, directories }));
   }
-  sample({ include_disk = false, include_threads = false } = {}) {
+  async sample(options = {}) {
+    if (options === null || typeof options !== "object"
+        || ![Object.prototype, null].includes(Object.getPrototypeOf(options)))
+      throw new TypeError("sample options must be an object");
+    if (Reflect.ownKeys(options).some(key => key !== "include_disk" && key !== "include_threads"))
+      throw new RangeError("unknown sample option; expected include_disk or include_threads");
+    const { include_disk = false, include_threads = false } = options;
     return this.#request("sample", { include_disk, include_threads });
   }
   close() {

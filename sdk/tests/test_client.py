@@ -1,4 +1,5 @@
 import asyncio
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -76,6 +77,97 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
                 await m.configure(cfg)
                 value = await m.sample(include_disk=True)
                 self.assertEqual(value["config"], cfg)
+
+    async def test_invalid_config_does_not_clear_last_good_or_replay(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / "marker"
+            async with self.client("crash-once", [str(marker)], backoff=0) as m:
+                config = {"groups": [{"name": "kept", "pids": [5]}], "directories": []}
+                await m.configure(config)
+                with self.assertRaisesRegex(ValueError, "unknown configuration field"):
+                    await m.configure({"group": []})
+                with self.assertRaises(TypeError):
+                    await m.configure([])
+                with self.assertRaises(TransportError):
+                    await m.sample()
+                # A typo must not start an unconfigured child after a crash either.
+                with self.assertRaisesRegex(ValueError, "unknown configuration field"):
+                    await m.configure({"directory": []})
+                self.assertEqual((await m.sample())["config"], config)
+                # Explicitly empty remains a valid replacement.
+                await m.configure({})
+                self.assertEqual((await m.sample())["config"], {"groups": [], "directories": []})
+
+    async def test_request_content_limit_counts_utf8_not_delimiter(self):
+        config = {"groups": [{"name": "\u6d4b" * 10000}], "directories": []}
+        frame = {**config, "v": 1, "id": "1", "op": "configure"}
+        base = len(json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        config["groups"][0]["name"] += "x" * (65536 - base)
+        async with self.client("request-limit") as m:
+            reply = await m.configure(config)
+            self.assertEqual(reply["request_bytes"], 65536)
+            original = config["groups"][0]["name"]
+            config["groups"][0]["name"] += "x"
+            with self.assertRaisesRegex(ValueError, "request exceeds 64 KiB"):
+                await m.configure(config)
+            self.assertEqual((await m.sample())["config"]["groups"][0]["name"], original)
+
+    async def test_exact_limit_config_can_replay_after_sequence_grows(self):
+        config = {"groups": [{"name": "\u6d4b" * 10000}], "directories": []}
+        frame = {**config, "v": 1, "id": "1", "op": "configure"}
+        base = len(json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        config["groups"][0]["name"] += "x" * (65536 - base)
+        with tempfile.TemporaryDirectory() as folder:
+            async with self.client("request-limit-crash-once", [str(Path(folder) / "marker")],
+                                   backoff=0) as m:
+                self.assertEqual((await m.configure(config))["request_bytes"], 65536)
+                for _ in range(8):
+                    await m.hello()
+                with self.assertRaises(TransportError):
+                    await m.sample()
+                self.assertEqual((await m.sample())["config"], config)
+
+    async def test_response_limit_includes_lf(self):
+        async with self.client("response-limit") as m:
+            data = await m.sample()
+            frame = {"v": 1, "id": "1", "ok": True, "data": data}
+            self.assertEqual(len(json.dumps(frame, separators=(",", ":")).encode("utf-8")) + 1,
+                             8 * 1024 * 1024)
+        async with self.client("response-limit-plus-one") as m:
+            with self.assertRaises(TransportError):
+                await m.sample()
+
+    async def test_cancelled_close_keeps_reaping_and_second_close_waits(self):
+        m = self.client("slow-close")
+        proc = None
+        first = None
+        try:
+            await m.hello()
+            proc = m._proc
+            first = asyncio.create_task(m.close())
+            async with asyncio.timeout(3):
+                while m._proc is not None:
+                    await asyncio.sleep(.005)
+            self.assertIsNone(proc.returncode)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            second = asyncio.create_task(m.close())
+            third = asyncio.create_task(m.close())
+            await asyncio.wait_for(asyncio.gather(second, third), 4)
+            self.assertIsNotNone(proc.returncode)
+            await m.close()
+            with self.assertRaises(RuntimeError):
+                await m.hello()
+        finally:
+            if first is not None and not first.done():
+                first.cancel()
+                await asyncio.gather(first, return_exceptions=True)
+            await m.close()
+            # Keep the test safe even if it is run against a regressed SDK.
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
 
     async def test_missing_executable(self):
         async with MonitorClient(str(HERE / "not-a-sidecar.exe")) as m:
