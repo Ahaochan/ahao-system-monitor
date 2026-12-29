@@ -2,7 +2,7 @@
 
 后端按语言二选一。浏览器如需线程合并、排序或趋势数据，可另外使用 [view/](view/README.md)，不必安装另一种宿主客户端。
 
-这两份标准库客户端使用同一套 v1 协议。任选一份随宿主部署，使用宿主配置的绝对可执行文件路径（不要从浏览器请求中取这个路径）。exe 是子进程，不对外监听，不需要把 Python 引入 Node 服务或反过来。
+这两份标准库客户端使用同一套 v1 协议。任选一份随宿主部署，使用宿主配置的绝对可执行文件路径（不要从浏览器请求中取这个路径）。采集器是子进程，不对外监听，不需要把 Python 引入 Node 服务或反过来。
 
 | 宿主 | 可直接使用的文件 | 从仓库根目录运行示例 |
 |---|---|---|
@@ -17,16 +17,16 @@
 
 **宿主进程边界。** 多 worker 的 Python/Node 服务请选择一个负责采样的 worker，勿把每个 HTTP 请求或每个 UI 页签做成独立采集器。准确的权限、不受信输入的隔离、历史持久化和应用级共享缓存由宿主负责。只向 configure 提供宿主本身认可的 PID 及本地目录，切勿把任意用户输入直接透传。
 
-## 验证传输层（不要求已构建 exe）
+## 验证传输层（不要求已构建采集器）
 
 ```powershell
 python -B -m unittest discover -s sdk/tests -p test_client.py -v
 node --test sdk/tests/client.test.mjs
 ```
 
-Node 测试会启动同目录的 Python **测试替身**；可用环境变量 `PYTHON` 指定解释器。Node 实际运行 SDK **不需要 Python**。错误 ID、输出超长、进程无响应、进程崩溃/配置恢复、无效配置不替换成功配置、正常 shutdown 均有覆盖。设备指标的准确性则应使用真实 exe 验收，不能由上述替身测试证明。
+Node 测试会启动同目录的 Python **测试替身**；可用环境变量 `PYTHON` 指定解释器。Node 实际运行 SDK **不需要 Python**。错误 ID、输出超长、进程无响应、进程崩溃/配置恢复、无效配置不替换成功配置、正常 shutdown 均有覆盖。设备指标的准确性则应使用实际平台可执行文件验收，不能由上述替身测试证明。
 
-构建完成后，在 Windows 仓库根目录执行 `python -B sdk/tests/live_examples.py dist/ahao-system-monitor.exe`。它会验证两个真实宿主各自 PID、线程、RSS 与第二帧 CPU，而不只是检查能否启动。
+构建完成后，在仓库根目录执行 `python -B sdk/tests/live_examples.py dist/ahao-system-monitor.exe`（Windows）或 `python3 -B sdk/tests/live_examples.py dist/ahao-system-monitor`（Linux/macOS）。验证两个真实宿主各自 PID、RSS 与第二帧 CPU，并严格区分观测线程与权限限制导致的 macOS 范围不完整。可执行文件须匹配宿主所在平台和架构。
 
 恢复时，如果目录已迁移导致旧配置不可用，宿主可在退避结束后直接发送新的 configure 替换，不必先恢复旧配置。替换被拒绝时，仍保留最后成功的配置，并关闭尚未配置成功的新子进程；不会从空配置返回假成功的样本。
 

@@ -1,6 +1,6 @@
 # v0.1.0 Windows 本机验收记录
 
-2026-12-29，Windows x64，Rust/Cargo 1.101.0（现有本机 GNU 工具链），Python 3.13、Node.js v24.14.1。此记录针对本仓库，**ETF1 和 Icarus 尚未接入**。
+2026-12-29，Windows x64，Rust/Cargo 1.101.0（现有本机 GNU 工具链），Python 3.13、Node.js v24.14.1。此记录针对本仓库，不包含实际宿主接入验收。
 
 ## 可交付结果
 
@@ -13,7 +13,7 @@
 
 ## 小规模真实指标对照
 
-通过 `scripts/smoke_metrics.py` 监控测试脚本自己的进程，使用 ETF1 的既有 psutil 7.2.2 版本作为 RSS/USS 参考；没有修改或接管 ETF1。该次实测仅覆盖本机小范围采样，不能外推到任意进程数量/大目录。
+通过 `scripts/smoke_metrics.py` 监控测试脚本自己的进程，使用本机既有 psutil 7.2.2 作为 RSS/USS 参考；没有修改或接管任何宿主。该次实测仅覆盖本机小范围采样，不能外推到任意进程数量/大目录。
 
 | 指标 | Sidecar | 对照 |
 |---|---:|---:|

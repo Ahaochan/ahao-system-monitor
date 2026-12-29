@@ -1,12 +1,21 @@
 //! Bounded, read-only directory sizing. Counts logical file lengths per directory entry,
 //! not unique physical allocation. No file contents are read.
-use serde_json::{json, Value};
+#[cfg(any(windows, test))]
+use serde_json::json;
+use serde_json::Value;
+use std::time::Duration;
+#[cfg(windows)]
+use std::{collections::BTreeSet, io, time::Instant};
+#[cfg(any(windows, test))]
 use std::{
-    collections::BTreeSet,
-    fs, io,
+    fs,
     path::{Component, Path, PathBuf},
-    time::{Duration, Instant},
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "disk_unix.rs"]
+mod unix;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use unix::{checked, measure};
 
 const ENTRY_BUDGET: usize = 20_000;
 const TIME_BUDGET: Duration = Duration::from_millis(250);
@@ -23,6 +32,7 @@ enum PathCheckError {
     TooDeep,
 }
 
+#[cfg(windows)]
 fn refused() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -120,30 +130,7 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
-mod platform {
-    use super::*;
-    pub fn is_link(m: &fs::Metadata) -> bool {
-        m.file_type().is_symlink()
-    }
-    pub fn local(_: &Path) -> bool {
-        true
-    }
-    pub fn safe_part(_: &str) -> bool {
-        true
-    }
-    pub fn guard(path: &Path) -> io::Result<fs::File> {
-        let m = fs::symlink_metadata(path)?;
-        if !m.is_dir() || is_link(&m) {
-            return Err(refused());
-        }
-        fs::File::open(path)
-    }
-    pub fn volume(_: &Path) -> Option<(u64, u64)> {
-        None
-    }
-}
-
+#[cfg(windows)]
 fn checked(path: &str) -> Result<(PathBuf, Vec<fs::File>), PathCheckError> {
     let p = Path::new(path);
     if path.chars().any(char::is_control)
@@ -191,6 +178,7 @@ pub fn validate_path(path: &str) -> Result<(), &'static str> {
     })
 }
 
+#[cfg(windows)]
 struct Frame {
     _guard: Option<fs::File>,
     entries: fs::ReadDir,
@@ -199,6 +187,7 @@ struct Frame {
 pub fn collect(name: &str, path: &str) -> Value {
     measure(name, path, ENTRY_BUDGET, TIME_BUDGET)
 }
+#[cfg(windows)]
 fn measure(name: &str, path: &str, limit: usize, timeout: Duration) -> Value {
     let start = Instant::now();
     let mut out = json!({"name":name,"path":path,"bytes":null,"files":null,"partial":true,
@@ -302,8 +291,13 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     static ID: AtomicU64 = AtomicU64::new(0);
-    fn fixture() -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
+    pub(super) fn fixture() -> PathBuf {
+        let tmp = std::env::temp_dir();
+        // macOS commonly returns /var/... which is a symlink. Only resolve
+        // the test fixture base, not any provided/configured user directory.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let tmp = fs::canonicalize(tmp).unwrap();
+        let p = tmp.join(format!(
             "ahao-sidecar-disk-{}-{}",
             std::process::id(),
             ID.fetch_add(1, Ordering::Relaxed)
@@ -467,7 +461,6 @@ mod tests {
         assert_eq!(o["bytes"], 8);
         assert_eq!(o["files"], 2);
         assert_eq!(o["partial"], false);
-        #[cfg(windows)]
         assert!(
             o["volume_total_bytes"].as_u64().unwrap() > 0
                 && o["volume_available_bytes"].as_u64().is_some()
@@ -497,6 +490,42 @@ mod tests {
         fs::remove_dir(p.join("sub")).unwrap();
         fs::remove_dir(p).unwrap();
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn skips_symlinks_without_following_their_targets() {
+        use std::os::unix::fs::symlink;
+        let mut root = TreeFixture::new();
+        root.write("inside", b"123");
+        let mut outside = TreeFixture::new();
+        outside.push_dir("nested");
+        outside.write("sentinel", b"outside tree");
+        let dir_link = root.deepest().join("jump");
+        symlink(outside.deepest().parent().unwrap(), &dir_link).unwrap();
+        root.files.push(dir_link.clone());
+        let file_link = root.deepest().join("file-link");
+        symlink(outside.deepest().join("sentinel"), &file_link).unwrap();
+        root.files.push(file_link);
+        assert!(validate_path("/").is_err());
+        assert!(validate_path(dir_link.to_str().unwrap()).is_err());
+        assert!(validate_path(dir_link.join("nested").to_str().unwrap()).is_err());
+
+        let result = measure(
+            "test",
+            root.deepest().to_str().unwrap(),
+            100,
+            Duration::from_secs(10),
+        );
+        assert_eq!(result["bytes"], 3);
+        assert_eq!(result["files"], 1);
+        assert_eq!(result["partial"], false);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejects_nonlocal_or_pseudo_filesystem_roots() {
+        assert!(validate_path("/proc").is_err());
+        assert!(validate_path("/proc/sys").is_err());
+    }
+
     #[cfg(windows)]
     #[test]
     fn skips_junction_and_rejects_nested_junction_target() {

@@ -75,7 +75,7 @@ def run(exe, duration, interval):
     cache = ROOT / ".build-cache"
     cache.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="soak-", dir=cache) as td:
-        folder = Path(td)
+        folder = Path(td).resolve(strict=True)
         (folder / "fixture.bin").write_bytes(b"x" * 8192)
         proc = subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL,
@@ -111,7 +111,9 @@ def run(exe, duration, interval):
         started = None
         latencies = []
         rss = []
-        handles = []
+        resource_counts = []
+        count_key = "handles" if os.name == "nt" else "file_descriptors"
+        thread_visibility = set()
         cpu_samples = []
         missed = 0
         warnings = set()
@@ -171,7 +173,14 @@ def run(exe, duration, interval):
                     require(p["created_100ns"] == initial_process and p["cpu_single_percent"] is not None,
                             "process identity changed or CPU sample missing")
                 require(p["rss_bytes"] is not None and p["rss_bytes"] > 0, "missing process resident memory")
-                require(any(t["tid"] == threading.get_native_id() for t in p["threads"]), "missing own live thread")
+                if not p["threads"]:
+                    require(sys.platform == "darwin" and "thread_scope_partial" in value["issues"] and
+                            "thread_snapshot:macos_external_inspect_port_unavailable" in p["issues"],
+                            "missing own live thread without a platform diagnosis")
+                    thread_visibility.add("macos_external_unavailable")
+                else:
+                    require(any(t["tid"] == threading.get_native_id() for t in p["threads"]), "missing own native thread")
+                    thread_visibility.add("native_tid_verified")
                 require(len(value["directories"]) == 1, "expected one fixture directory")
                 d = value["directories"][0]
                 require(d["name"] == "fixture" and d["bytes"] == 8192 and d["files"] == 1 and not d["partial"],
@@ -179,7 +188,8 @@ def run(exe, duration, interval):
 
                 if observed is not None:
                     rss.append(resource(lambda: observed.memory_info().rss, "RSS"))
-                    handles.append(resource(lambda: observed.num_handles(), "handle count"))
+                    resource_counts.append(resource(lambda: observed.num_handles() if os.name == "nt"
+                                                    else observed.num_fds(), count_key))
                     cpu = resource(lambda: sum(observed.cpu_times()[:2]), "CPU")
                     cpu_samples.append((time.monotonic(), cpu))
 
@@ -198,7 +208,7 @@ def run(exe, duration, interval):
             latency_stats = summary(latencies)
             timing_ok = latency_stats["p95"] <= interval * 1000 and missed <= max(1, math.floor(len(latencies) * .05))
             rss_result = growth_report(rss, 8 * 1024 * 1024, .5, elapsed)
-            handles_result = growth_report(handles, 12, .25, elapsed)
+            count_result = growth_report(resource_counts, 12, .25, elapsed)
             cpu_complete = len(cpu_samples) >= 2 and all(value is not None for _, value in cpu_samples)
             cpu_result = {"status": "unavailable"}
             if cpu_complete:
@@ -216,8 +226,8 @@ def run(exe, duration, interval):
                     "distribution": summary(percents),
                 }
 
-            resource_failed = any(r["status"] == "over_budget" for r in (rss_result, handles_result))
-            resources_verified = cpu_complete and all(r["status"] == "within_budget" for r in (rss_result, handles_result))
+            resource_failed = any(r["status"] == "over_budget" for r in (rss_result, count_result))
+            resources_verified = cpu_complete and all(r["status"] == "within_budget" for r in (rss_result, count_result))
             result = "failed" if resource_failed or not timing_ok else (
                 "within_observed_budgets" if resources_verified else "functional_only")
             report = {
@@ -225,9 +235,10 @@ def run(exe, duration, interval):
                 "interval_seconds": interval, "samples": len(latencies), "missed_slots": missed,
                 "timing_within_budget": timing_ok, "roundtrip_ms": latency_stats,
                 "functional": "passed", "psutil_version": getattr(psutil, "__version__", None),
-                "rss_bytes": rss_result, "handles": handles_result, "cpu": cpu_result,
+                "rss_bytes": rss_result, count_key: count_result, "cpu": cpu_result,
+                "resource_count_kind": count_key, "external_thread_visibility": sorted(thread_visibility),
                 "warnings": sorted(warnings),
-                "interpretation": ("Local fixed-load checks only. RSS and handles use median "
+                "interpretation": ("Local fixed-load checks only. RSS and handle/descriptor counts use median "
                                    "growth budgets after warm-up; CPU is observed, not capped. "
                                    "A pass does not prove absence of leaks or other workload regressions."),
             }

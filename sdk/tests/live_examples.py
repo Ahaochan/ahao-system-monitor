@@ -1,4 +1,4 @@
-"""Windows integration smoke: both SDKs, their real host PID, and the built exe."""
+"""Native integration smoke: both SDKs, their real host PID, and a platform binary."""
 import json
 import os
 from pathlib import Path
@@ -36,11 +36,22 @@ def verify(command, group):
             assert len(processes) == 1
             p = processes[0]
             assert p["pid"] == host_pid and p["groups"] == [group], (host_pid, p["pid"], p.get("issues"))
-            assert p["rss_bytes"] > 0 and len(p["threads"]) >= 1, p.get("issues")
+            assert p["rss_bytes"] > 0 and isinstance(p["created_100ns"], str), p.get("issues")
+            if not p["threads"]:
+                assert sys.platform == "darwin" and "thread_scope_partial" in row["issues"]
+                assert "thread_snapshot:macos_external_inspect_port_unavailable" in p["issues"]
+            else:
+                assert all(isinstance(t["tid"], int) and t["tid"] > 0 for t in p["threads"])
+                assert any(t["created_100ns"] is not None for t in p["threads"]) or (
+                    sys.platform == "darwin" and all("thread_created:unavailable_on_macos" in t["issues"]
+                                                       for t in p["threads"]))
             assert row["directories"] == []
         cpu = after["processes"][0]["cpu_machine_percent"]
         assert cpu is not None and 0 <= cpu <= 100, cpu
-        print(f"{group}: pass; own PID matched, {len(after['processes'][0]['threads'])} threads, two frames")
+        visibility = after["processes"][0]["threads"]
+        print(f"{group}: pass; own PID matched, " +
+              (f"{len(visibility)} observed threads" if visibility else "external thread scope unavailable (macOS)") +
+              ", two frames")
 
 
 if __name__ == "__main__":

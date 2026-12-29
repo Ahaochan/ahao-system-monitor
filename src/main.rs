@@ -4,10 +4,37 @@ use std::{
     io::{self, BufRead, Write},
 };
 mod disk;
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix;
+#[cfg(target_os = "windows")]
 mod win;
-#[cfg(not(windows))]
-compile_error!("This version of ahao-system-monitor requires Windows 10+.");
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use unix::Collector;
+#[cfg(target_os = "windows")]
+use win::Collector;
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+compile_error!("ahao-system-monitor supports Windows, Linux and macOS only.");
+
+// Capabilities describe implemented metrics, not a guarantee that each target
+// is readable. Per-sample issues and null values report unavailable metrics.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+const CAPABILITIES: &[&str] = &[
+    "host",
+    "processes",
+    "threads",
+    "uss",
+    "directories",
+    "volumes",
+];
+#[cfg(target_os = "macos")]
+// Unprivileged public APIs expose only the collector's own thread details.
+const CAPABILITIES: &[&str] = &[
+    "host",
+    "processes",
+    "threads_self",
+    "directories",
+    "volumes",
+];
 const MAX_LINE: usize = 65536;
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 #[derive(Debug, Default, Clone)]
@@ -133,13 +160,13 @@ impl Config {
 }
 struct App {
     cfg: Config,
-    state: win::Collector,
+    state: Collector,
 }
 impl App {
     fn new() -> Self {
         Self {
             cfg: Config::default(),
-            state: win::Collector::new(),
+            state: Collector::new(),
         }
     }
     fn request(&mut self, r: Value) -> (Value, bool) {
@@ -178,7 +205,7 @@ impl App {
         }
         let data = match op {
             "hello" => {
-                json!({"name":"ahao-system-monitor","version":env!("CARGO_PKG_VERSION"),"protocol_version":1,"platform":std::env::consts::OS,"capabilities":["host","processes","threads","uss","directories","volumes"]})
+                json!({"name":"ahao-system-monitor","version":env!("CARGO_PKG_VERSION"),"protocol_version":1,"platform":std::env::consts::OS,"capabilities":CAPABILITIES})
             }
             "configure" => {
                 let mut v = r.clone();
@@ -415,6 +442,34 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hello_uses_platform_capabilities_and_preserves_v1() {
+        let (reply, _) = App::new().request(json!({"v":1,"id":"h","op":"hello"}));
+        assert_eq!(reply["v"], 1);
+        assert_eq!(reply["id"], "h");
+        assert_eq!(reply["ok"], true);
+        let d = &reply["data"];
+        assert_eq!(d["name"], "ahao-system-monitor");
+        assert_eq!(d["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(d["protocol_version"], 1);
+        assert_eq!(d["platform"], std::env::consts::OS);
+        let capabilities = d["capabilities"].as_array().unwrap();
+        for cap in ["host", "processes", "directories", "volumes"] {
+            assert!(capabilities.contains(&json!(cap)));
+        }
+        assert_eq!(
+            capabilities.contains(&json!("uss")),
+            !cfg!(target_os = "macos")
+        );
+        assert_eq!(
+            capabilities.contains(&json!("threads")),
+            !cfg!(target_os = "macos")
+        );
+        assert_eq!(
+            capabilities.contains(&json!("threads_self")),
+            cfg!(target_os = "macos")
+        );
+    }
     #[test]
     fn oversized_then_good() {
         let mut wire = vec![b'x'; MAX_LINE + 2];

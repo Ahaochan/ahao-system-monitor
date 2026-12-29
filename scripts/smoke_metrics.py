@@ -1,4 +1,4 @@
-"""Real harmless Windows smoke test; optional psutil cross-check (no install)."""
+"""Real harmless native-platform smoke test; optional psutil cross-check (no install)."""
 import json
 import os
 import queue
@@ -14,13 +14,32 @@ try:
 except ImportError:
     psutil = None
 
+def thread_visibility(sample, process, native_tid):
+    if not process["threads"]:
+        assert sys.platform == "darwin" and "thread_scope_partial" in sample["issues"]
+        assert "thread_snapshot:macos_external_inspect_port_unavailable" in process["issues"]
+        return "macos_external_unavailable"
+    assert any(t["tid"] == native_tid for t in process["threads"]), process["threads"]
+    for thread in process["threads"]:
+        assert isinstance(thread["tid"], int) and thread["tid"] > 0
+        if thread["created_100ns"] is None:
+            assert sys.platform == "darwin" and "thread_created:unavailable_on_macos" in thread["issues"]
+        else:
+            assert isinstance(thread["created_100ns"], str) and thread["created_100ns"].isdigit()
+    return "native_tid_verified"
+
+
+if not __debug__:
+    raise SystemExit("Do not pass -O: this check uses assertions.")
+
 root = Path(__file__).resolve().parents[1]
-exe = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / 'dist' / 'ahao-system-monitor.exe'
+default_binary = "ahao-system-monitor.exe" if os.name == "nt" else "ahao-system-monitor"
+exe = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / 'dist' / default_binary
 assert exe.is_file(), exe
 cache = root / '.build-cache'
 cache.mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(prefix='smoke-', dir=cache) as td:
-    folder = Path(td)
+    folder = Path(td).resolve(strict=True)
     (folder / 'fixture.bin').write_bytes(b'x' * 8192)
     worker = subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, encoding='utf-8',
@@ -61,7 +80,7 @@ with tempfile.TemporaryDirectory(prefix='smoke-', dir=cache) as td:
         assert p1['pid'] == pid and set(p1['groups']) == {'self','overlap'}
         assert p1['cpu_single_percent'] is None and isinstance(p1['created_100ns'], str)
         assert p1['rss_bytes'] > 0
-        assert any(t['tid'] == threading.get_native_id() for t in p1['threads'])
+        visibility = thread_visibility(first, p1, threading.get_native_id())
         d = first['directories'][0]
         assert d['bytes'] == 8192 and d['files'] == 1 and not d['partial']
         assert d['volume_total_bytes'] >= d['volume_available_bytes'] > 0
@@ -72,6 +91,8 @@ with tempfile.TemporaryDirectory(prefix='smoke-', dir=cache) as td:
         time.sleep(0.7)
         second = request('sample', include_threads=True)
         p2 = second['processes'][0]
+        assert p2["pid"] == pid and p2["created_100ns"] == p1["created_100ns"]
+        thread_visibility(second, p2, threading.get_native_id())
         assert second['timestamp_ms'] > first['timestamp_ms']
         assert p2['cpu_single_percent'] is not None and p2['cpu_single_percent'] > 0
         assert abs(p2['cpu_single_percent']/second['logical_cores'] - p2['cpu_machine_percent']) < 1e-8
@@ -79,11 +100,15 @@ with tempfile.TemporaryDirectory(prefix='smoke-', dir=cache) as td:
         assert abs(p2['cpu_single_percent']-expected) < 20, (expected,p2['cpu_single_percent'])
         metrics = {'version': hello['version'], 'binary_bytes': exe.stat().st_size,
                    'disk_fixture_bytes': d['bytes'], 'threads': len(p2['threads']),
+                   'external_thread_visibility': visibility,
                    'cpu_single_percent': round(p2['cpu_single_percent'],2),
                    'cpu_reference_percent': round(expected,2)}
         if psutil is not None:
             proc = psutil.Process(pid)
-            ref = proc.memory_full_info()
+            try:
+                ref = proc.memory_full_info()
+            except (psutil.AccessDenied, NotImplementedError):
+                ref = proc.memory_info()
             # Working sets are live measurements; allow modest concurrent allocation/working-set variation.
             assert abs(p2['rss_bytes']-ref.rss) <= max(8*1024**2, ref.rss*0.2)
             if p2['uss_bytes'] is not None and hasattr(ref,'uss'):
@@ -99,6 +124,16 @@ with tempfile.TemporaryDirectory(prefix='smoke-', dir=cache) as td:
                            uss_reference=getattr(ref,'uss',None),
                            sidecar_rss_bytes=sp.memory_info().rss,
                            sidecar_cpu_single_percent=round(own_delta/(time.perf_counter()-interval)*100,2))
+        if sys.platform == "darwin":
+            # The adapter can inspect its own Mach task; the test host is an
+            # external process. Verify both paths without asking for task ports.
+            request("configure", groups=[{"name": "collector", "pids": [worker.pid], "include_descendants": False}])
+            own = request("sample", include_threads=True)["processes"][0]
+            assert own["pid"] == worker.pid and own["rss_bytes"] > 0
+            assert own["threads"] and all(t["tid"] > 0 and
+                (t["created_100ns"] is not None or "thread_created:unavailable_on_macos" in t["issues"])
+                for t in own["threads"])
+            metrics["collector_thread_count"] = len(own["threads"])
         request('shutdown')
         assert worker.wait(timeout=5) == 0
         metrics['sample_roundtrip_ms'] = durations
@@ -106,6 +141,11 @@ with tempfile.TemporaryDirectory(prefix='smoke-', dir=cache) as td:
     finally:
         if worker.poll() is None:
             worker.terminate()
-            worker.wait(timeout=5)
+            try:
+                worker.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait(timeout=5)
+        reader.join(timeout=5)
         worker.stdin.close()
         worker.stdout.close()
