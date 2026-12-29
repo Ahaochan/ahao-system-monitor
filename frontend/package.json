@@ -1,0 +1,17 @@
+{
+  "name": "@ahao/system-monitor-view",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Framework-neutral views over ahao-system-monitor NDJSON snapshots",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.mts",
+      "import": "./lib/index.mjs"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test index.test.mjs"
+  }
+}
