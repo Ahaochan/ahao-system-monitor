@@ -55,7 +55,7 @@ export class MonitorClient {
       if (lf === -1) return;
       try {
         const r = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(p.parts, p.size)));
-        if (r?.v !== 1 || r.id !== p.id || typeof r.ok !== "boolean"
+        if (r?.v !== 2 || r.id !== p.id || typeof r.ok !== "boolean"
             || (r.ok ? !Object.hasOwn(r, "data") : !r.error || typeof r.error !== "object" || Array.isArray(r.error)))
           throw Error("invalid reply envelope or correlation ID");
         p.finish(r.data, r.ok ? null : new RemoteError(r.error));
@@ -65,7 +65,7 @@ export class MonitorClient {
   }
   #exchange(s, op, fields) {
     const id = String(++this.#seq);
-    const line = Buffer.from(JSON.stringify({ ...fields, v: 1, id, op }) + "\n");
+    const line = Buffer.from(JSON.stringify({ ...fields, v: 2, id, op }) + "\n");
     if (line.length - 1 > REQUEST_LIMIT) throw new RangeError("request exceeds 64 KiB (JSON content)");
     if (s.dead) throw new TransportError("sidecar is no longer running");
     return new Promise((resolve, reject) => {
@@ -137,6 +137,19 @@ export class MonitorClient {
       throw new RangeError("unknown sample option; expected include_disk or include_threads");
     const { include_disk = false, include_threads = false } = options;
     return this.#request("sample", { include_disk, include_threads });
+  }
+  async scanDisk(options = {}) {
+    if (options === null || typeof options !== "object"
+        || ![Object.prototype, null].includes(Object.getPrototypeOf(options)))
+      throw new TypeError("scanDisk options must be an object");
+    if (Reflect.ownKeys(options).some(key => key !== "names"))
+      throw new RangeError("unknown scanDisk option; expected names");
+    if (options.names !== undefined) {
+      if (!Array.isArray(options.names))
+        throw new TypeError("scanDisk names must be an array");
+      return this.#request("scan_disk", { names: [...options.names] });
+    }
+    return this.#request("scan_disk", {});
   }
   close() {
     return this.#enqueue(async () => {

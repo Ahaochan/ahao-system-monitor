@@ -58,18 +58,19 @@ with tempfile.TemporaryDirectory(prefix='smoke-', dir=cache) as td:
         counter += 1
         token = str(counter)
         t = time.perf_counter()
-        worker.stdin.write(json.dumps({'v': 1, 'id': token, 'op': op, **params}) + '\n')
+        worker.stdin.write(json.dumps({'v': 2, 'id': token, 'op': op, **params}) + '\n')
         worker.stdin.flush()
         line = lines.get(timeout=15)
         assert line is not None, 'sidecar exited'
         response = json.loads(line)
-        assert response['id'] == token and response['v'] == 1 and response['ok'], response
+        assert response['id'] == token and response['v'] == 2 and response['ok'], response
         if op == 'sample':
             durations.append(round((time.perf_counter()-t)*1000, 2))
         return response['data']
     try:
         hello = request('hello')
-        assert hello['protocol_version'] == 1
+        assert hello['protocol_version'] == 2
+        assert 'async_disk' in hello['capabilities']
         pid = os.getpid()
         request('configure', groups=[{'name':'self','pids':[pid],'include_descendants': False},
                                     {'name':'overlap','pids':[pid],'include_descendants': False}],
@@ -82,8 +83,23 @@ with tempfile.TemporaryDirectory(prefix='smoke-', dir=cache) as td:
         assert p1['rss_bytes'] > 0
         visibility = thread_visibility(first, p1, threading.get_native_id())
         d = first['directories'][0]
-        assert d['bytes'] == 8192 and d['files'] == 1 and not d['partial']
-        assert d['volume_total_bytes'] >= d['volume_available_bytes'] > 0
+        assert d['status'] in ('scanning', 'ready'), d
+        deadline = time.perf_counter() + 5.0
+        while d['status'] == 'scanning' and time.perf_counter() < deadline:
+            time.sleep(0.02)
+            d = request('scan_disk', names=[])['directories'][0]
+        assert d['status'] == 'ready' and d['bytes'] == 8192 and d['files'] == 1 and not d['partial'], d
+        assert d['scanned_at_ms'] and d['volume_total_bytes'] >= d['volume_available_bytes'] > 0
+        # Verify explicit non-blocking scan_disk picks up newly added files
+        (folder / 'extra.bin').write_bytes(b'y' * 4096)
+        queued = request('scan_disk', names=['fixture'])
+        assert queued['queued'] == 1
+        deadline2 = time.perf_counter() + 5.0
+        d2 = queued['directories'][0]
+        while (d2['scanning'] or d2['bytes'] != 12288) and time.perf_counter() < deadline2:
+            time.sleep(0.02)
+            d2 = request('scan_disk', names=[])['directories'][0]
+        assert d2['status'] == 'ready' and d2['bytes'] == 12288 and d2['files'] == 2 and not d2['partial'], d2
         t = time.perf_counter()
         cpu0 = time.process_time()
         while time.perf_counter() - t < 0.30:

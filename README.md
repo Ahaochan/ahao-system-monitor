@@ -76,6 +76,8 @@ python3 -B scripts/soak_metrics.py "$exe" --duration 600 --interval 2
 
 ## 平台与验收状态
 
-v0.2.0 增加 Linux/macOS 原生适配器，字段仍使用 v1 契约；权限或平台无法提供的指标返回 null/范围不完整诊断。macOS 当前仅支持采集器自身的实际 OS 线程（`hello.capabilities` 中的 `threads_self`），不读取其他宿主进程的线程或要求控制 task port 权限；其他进程的 CPU/RSS 等进程级数据仍按能力采集。macOS x86_64、arm64 的 Rust 测试代码交叉检查通过，未在原生 macOS 环境实际运行；Linux 进程/线程采样要求 Linux 4.1+ 且 procfs 与采集器/宿主 PID 命名空间一致；无法验证时不采集进程/线程，主机指标仍可按可用性采集。完整平台测试边界与数据见 [v0.2.0 验收记录](docs/acceptance-v0.2.0.md)。仓库内 [.github/workflows/ci.yml](.github/workflows/ci.yml) 声明 Windows、Linux、macOS ARM64 和 macOS Intel 四种原生 runner 的构建、测试与实际接入门槛；存在该配置不等于已运行 CI 或已完成发布。
+v0.3.0 升级至协议 v2（`protocol_version: 2`），将目录扫描拆分为独立低优先级后台线程（Windows 宽目录支持最多 4 路有界并行遍历，安全上限 1,000,000 项 / 30 秒），新增 `scan_disk` 非阻塞触发与 `status`（`scanning`/`ready`/`partial`/`error`）状态字段，`sample` 不再因目录遍历阻塞实时指标采样。
+
+v0.2.0 增加 Linux/macOS 原生适配器；权限或平台无法提供的指标返回 null/范围不完整诊断。macOS 当前仅支持采集器自身的实际 OS 线程（`hello.capabilities` 中的 `threads_self`），不读取其他宿主进程的线程或要求控制 task port 权限；其他进程的 CPU/RSS 等进程级数据仍按能力采集。macOS x86_64、arm64 的 Rust 测试代码交叉检查通过，未在原生 macOS 环境实际运行；Linux 进程/线程采样要求 Linux 4.1+ 且 procfs 与采集器/宿主 PID 命名空间一致；无法验证时不采集进程/线程，主机指标仍可按可用性采集。完整平台测试边界与数据见 [v0.2.0 验收记录](docs/acceptance-v0.2.0.md)。仓库内 [.github/workflows/ci.yml](.github/workflows/ci.yml) 声明 Windows、Linux、macOS ARM64 和 macOS Intel 四种原生 runner 的构建、测试与实际接入门槛；存在该配置不等于已运行 CI 或已完成发布。
 
 历史记录：[v0.1.2 Windows 验收](docs/acceptance-v0.1.2.md)、[v0.1.1 目录布局验收](docs/acceptance-v0.1.1.md)和 [v0.1.0 指标对照](docs/acceptance-v0.1.0.md)。验收记录均不代表已接入业务项目。

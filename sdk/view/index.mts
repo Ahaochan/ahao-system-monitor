@@ -1,4 +1,4 @@
-/** Presentation primitives for monitor protocol v1. No timers, transport, DOM or storage. */
+/** Presentation primitives for monitor protocol v2. No timers, transport, DOM or storage. */
 export type Metric = number | null;
 export interface HostSample {
   issues: string[];
@@ -30,9 +30,13 @@ export interface ProcessSample {
   threads: ThreadSample[];
   issues: string[];
 }
+export type DirectoryStatus = 'scanning' | 'ready' | 'partial' | 'error';
 export interface DirectorySample {
   name: string;
   path: string;
+  status: DirectoryStatus;
+  scanning: boolean;
+  scanned_at_ms: Metric;
   bytes: Metric;
   files: Metric;
   partial: boolean;
@@ -84,16 +88,21 @@ function parseProcess(v:unknown):ProcessSample {
     cpu_single_percent:metric(p.cpu_single_percent),cpu_machine_percent:metric(p.cpu_machine_percent),rss_bytes:metric(p.rss_bytes),
     uss_bytes:metric(p.uss_bytes),private_commit_bytes:metric(p.private_commit_bytes),threads:list(p.threads).map(parseThread),issues:strings(p.issues)};
 }
+const DIRECTORY_STATUSES = new Set<DirectoryStatus>(['scanning', 'ready', 'partial', 'error']);
 function parseDirectory(v:unknown):DirectorySample {
   const d=rec(v);
+  const status=string(d.status) as DirectoryStatus;
+  if(!DIRECTORY_STATUSES.has(status)) throw new TypeError('Expected valid directory status');
+  if(typeof d.scanning !== 'boolean') throw new TypeError('Expected scanning flag');
   if(typeof d.partial !== 'boolean') throw new TypeError('Expected partial flag');
-  return {name:string(d.name),path:string(d.path),bytes:metric(d.bytes),files:idMetric(d.files),partial:d.partial,
+  return {name:string(d.name),path:string(d.path),status,scanning:d.scanning,scanned_at_ms:idMetric(d.scanned_at_ms),
+    bytes:metric(d.bytes),files:idMetric(d.files),partial:d.partial,
     volume_total_bytes:metric(d.volume_total_bytes),volume_available_bytes:metric(d.volume_available_bytes),issues:strings(d.issues)};
 }
-/** Accepts only a v1 sample success envelope, never silently turns a failure into an empty screen. */
+/** Accepts only a v2 sample success envelope, never silently turns a failure into an empty screen. */
 export function decodeSample(wire:unknown):Sample {
   const r=rec(wire);
-  if(r.v!==1 || typeof r.id!=='string') throw new TypeError('Unsupported protocol envelope');
+  if(r.v!==2 || typeof r.id!=='string') throw new TypeError('Unsupported protocol envelope');
   if(r.ok!==true) {
     const e=rec(r.error);
     throw new Error([e.code,e.message].filter(x=>typeof x==='string').join(': ') || 'Sidecar error');
@@ -187,7 +196,7 @@ function byteLabel(value:Metric,lowerBound=false):string {
   return (i===0?String(n):n.toFixed(1))+' '+units[i];
 }
 export function formatBytes(value:Metric):string { return byteLabel(value); }
-export function directorySize(d:DirectorySample):string {
+export function directorySize(d:Pick<DirectorySample,'bytes'|'partial'>):string {
   return d.bytes===null?'\u2014':(d.partial?'\u2265 ':'')+byteLabel(d.bytes,d.partial);
 }
 export function hostUsedMemory(s:Sample):Metric {

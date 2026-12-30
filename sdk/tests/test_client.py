@@ -100,7 +100,7 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_request_content_limit_counts_utf8_not_delimiter(self):
         config = {"groups": [{"name": "\u6d4b" * 10000}], "directories": []}
-        frame = {**config, "v": 1, "id": "1", "op": "configure"}
+        frame = {**config, "v": 2, "id": "1", "op": "configure"}
         base = len(json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         config["groups"][0]["name"] += "x" * (65536 - base)
         async with self.client("request-limit") as m:
@@ -114,7 +114,7 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_exact_limit_config_can_replay_after_sequence_grows(self):
         config = {"groups": [{"name": "\u6d4b" * 10000}], "directories": []}
-        frame = {**config, "v": 1, "id": "1", "op": "configure"}
+        frame = {**config, "v": 2, "id": "1", "op": "configure"}
         base = len(json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         config["groups"][0]["name"] += "x" * (65536 - base)
         with tempfile.TemporaryDirectory() as folder:
@@ -130,7 +130,7 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
     async def test_response_limit_includes_lf(self):
         async with self.client("response-limit") as m:
             data = await m.sample()
-            frame = {"v": 1, "id": "1", "ok": True, "data": data}
+            frame = {"v": 2, "id": "1", "ok": True, "data": data}
             self.assertEqual(len(json.dumps(frame, separators=(",", ":")).encode("utf-8")) + 1,
                              8 * 1024 * 1024)
         async with self.client("response-limit-plus-one") as m:
@@ -168,6 +168,17 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
             if proc is not None and proc.returncode is None:
                 proc.kill()
                 await proc.wait()
+
+    async def test_scan_disk_options_and_roundtrip(self):
+        async with self.client("ok") as m:
+            with self.assertRaises(TypeError):
+                await m.scan_disk(names="logs")
+            all_scan = await m.scan_disk()
+            self.assertEqual(all_scan["op"], "scan_disk")
+            self.assertIsNone(all_scan["names"])
+            named = await m.scan_disk(names=["logs", "data"])
+            self.assertEqual(named["op"], "scan_disk")
+            self.assertEqual(named["names"], ["logs", "data"])
 
     async def test_missing_executable(self):
         async with MonitorClient(str(HERE / "not-a-sidecar.exe")) as m:

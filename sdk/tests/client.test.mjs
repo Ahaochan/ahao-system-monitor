@@ -90,7 +90,7 @@ test("invalid configuration does not clear last good or its replay", async () =>
 
 test("request limit counts UTF-8 content excluding LF", async () => {
   const config = { groups: [{ name: "\u6d4b".repeat(10000) }], directories: [] };
-  const base = Buffer.byteLength(JSON.stringify({ ...config, v: 1, id: "1", op: "configure" }));
+  const base = Buffer.byteLength(JSON.stringify({ ...config, v: 2, id: "1", op: "configure" }));
   config.groups[0].name += "x".repeat(65536 - base);
   const m = client("request-limit");
   try {
@@ -107,7 +107,7 @@ test("response limit includes LF", async () => {
   const m = client("response-limit"), oversized = client("response-limit-plus-one");
   try {
     const data = await m.sample();
-    assert.equal(Buffer.byteLength(JSON.stringify({ v: 1, id: "1", ok: true, data })) + 1,
+    assert.equal(Buffer.byteLength(JSON.stringify({ v: 2, id: "1", ok: true, data })) + 1,
                  8 * 1024 * 1024);
     await assert.rejects(oversized.sample(), TransportError);
   } finally { await m.close(); await oversized.close(); }
@@ -115,7 +115,7 @@ test("response limit includes LF", async () => {
 
 test("exact limit configuration can replay after sequence grows", async () => {
   const config = { groups: [{ name: "\u6d4b".repeat(10000) }], directories: [] };
-  const base = Buffer.byteLength(JSON.stringify({ ...config, v: 1, id: "1", op: "configure" }));
+  const base = Buffer.byteLength(JSON.stringify({ ...config, v: 2, id: "1", op: "configure" }));
   config.groups[0].name += "x".repeat(65536 - base);
   const dir = await mkdtemp(join(tmpdir(), "monitor-test-"));
   const m = client("request-limit-crash-once", [join(dir, "marker")], { backoffMs: 0 });
@@ -142,5 +142,21 @@ test("sample rejects misspelled options without sending a request", async () => 
     assert.equal(second.id, "2");
     assert.equal(second.include_disk, false);
     assert.equal(second.include_threads, false);
+  } finally { await m.close(); }
+});
+
+test("scanDisk validates options and sends scan_disk operation", async () => {
+  const m = client("ok");
+  try {
+    await assert.rejects(m.scanDisk({ force: true }), /unknown scanDisk option/);
+    await assert.rejects(m.scanDisk([]), TypeError);
+    await assert.rejects(m.scanDisk(null), TypeError);
+    await assert.rejects(m.scanDisk({ names: "logs" }), TypeError);
+    const all = await m.scanDisk();
+    assert.equal(all.op, "scan_disk");
+    assert.equal(all.names, null);
+    const named = await m.scanDisk({ names: ["logs", "data"] });
+    assert.equal(named.op, "scan_disk");
+    assert.deepEqual(named.names, ["logs", "data"]);
   } finally { await m.close(); }
 });

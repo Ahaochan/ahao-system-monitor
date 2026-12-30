@@ -123,7 +123,7 @@ def run(exe, duration, interval):
             request_id += 1
             token = str(request_id)
             begin = time.monotonic()
-            command = json.dumps({"v": 1, "id": token, "op": op, **params}, ensure_ascii=False)
+            command = json.dumps({"v": 2, "id": token, "op": op, **params}, ensure_ascii=False)
             proc.stdin.write(command.encode("utf-8") + b"\n")
             proc.stdin.flush()
             try:
@@ -133,7 +133,7 @@ def run(exe, duration, interval):
             if isinstance(line, BaseException):
                 raise RuntimeError(f"{op}: {line}") from line
             result = json.loads(line.decode("utf-8"))
-            require(result["id"] == token and result["v"] == 1 and result["ok"], f"{op} failed: {result}")
+            require(result["id"] == token and result["v"] == 2 and result["ok"], f"{op} failed: {result}")
             return result["data"], time.monotonic() - begin
 
         try:
@@ -148,11 +148,17 @@ def run(exe, duration, interval):
                     return None
 
             info, _ = request("hello")
-            require(info["protocol_version"] == 1 and info["name"] == "ahao-system-monitor", "unexpected hello")
+            require(info["protocol_version"] == 2 and info["name"] == "ahao-system-monitor", "unexpected hello")
             pid = os.getpid()
             request("configure",
                     groups=[{"name": "soak-self", "pids": [pid], "include_descendants": False}],
                     directories=[{"name": "fixture", "path": str(folder)}])
+            disk_ready_deadline = time.monotonic() + 5.0
+            while time.monotonic() < disk_ready_deadline:
+                probe, _ = request("scan_disk", names=[])
+                if probe["directories"] and probe["directories"][0]["status"] == "ready":
+                    break
+                time.sleep(0.02)
             initial_process = None
             started = time.monotonic()
             deadline = started + duration
@@ -183,8 +189,10 @@ def run(exe, duration, interval):
                     thread_visibility.add("native_tid_verified")
                 require(len(value["directories"]) == 1, "expected one fixture directory")
                 d = value["directories"][0]
-                require(d["name"] == "fixture" and d["bytes"] == 8192 and d["files"] == 1 and not d["partial"],
+                require(d["name"] == "fixture" and d["status"] == "ready" and d["bytes"] == 8192 and d["files"] == 1 and not d["partial"],
                         "fixture size/count or complete scan changed")
+                if len(latencies) % 5 == 0:
+                    request("scan_disk")
 
                 if observed is not None:
                     rss.append(resource(lambda: observed.memory_info().rss, "RSS"))

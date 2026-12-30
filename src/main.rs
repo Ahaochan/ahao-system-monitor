@@ -15,6 +15,8 @@ use win::Collector;
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 compile_error!("ahao-system-monitor supports Windows, Linux and macOS only.");
 
+const PROTOCOL_VERSION: u64 = 2;
+
 // Capabilities describe implemented metrics, not a guarantee that each target
 // is readable. Per-sample issues and null values report unavailable metrics.
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -25,6 +27,7 @@ const CAPABILITIES: &[&str] = &[
     "uss",
     "directories",
     "volumes",
+    "async_disk",
 ];
 #[cfg(target_os = "macos")]
 // Unprivileged public APIs expose only the collector's own thread details.
@@ -34,6 +37,7 @@ const CAPABILITIES: &[&str] = &[
     "threads_self",
     "directories",
     "volumes",
+    "async_disk",
 ];
 const MAX_LINE: usize = 65536;
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
@@ -161,12 +165,14 @@ impl Config {
 struct App {
     cfg: Config,
     state: Collector,
+    disk: disk::DiskWorker,
 }
 impl App {
     fn new() -> Self {
         Self {
             cfg: Config::default(),
             state: Collector::new(),
+            disk: disk::DiskWorker::new(),
         }
     }
     fn request(&mut self, r: Value) -> (Value, bool) {
@@ -176,7 +182,7 @@ impl App {
             .filter(|x| !x.is_empty() && x.len() <= 128);
         let err = |code: &str, msg: &str| {
             (
-                json!({"v":1,"id":id,"ok":false,"error":{"code":code,"message":msg}}),
+                json!({"v":PROTOCOL_VERSION,"id":id,"ok":false,"error":{"code":code,"message":msg}}),
                 false,
             )
         };
@@ -186,14 +192,15 @@ impl App {
                 "id must be a non-empty string of up to 128 bytes",
             );
         }
-        if r.get("v").and_then(Value::as_u64) != Some(1) {
-            return err("unsupported_version", "expected protocol v=1");
+        if r.get("v").and_then(Value::as_u64) != Some(PROTOCOL_VERSION) {
+            return err("unsupported_version", "expected protocol v=2");
         }
         let op = r.get("op").and_then(Value::as_str).unwrap_or("");
         let allowed: &[&str] = match op {
             "hello" | "shutdown" => &[],
             "configure" => &["groups", "directories"],
             "sample" => &["include_disk", "include_threads"],
+            "scan_disk" => &["names"],
             _ => return err("unknown_op", "unknown operation"),
         };
         if r.as_object()
@@ -205,7 +212,7 @@ impl App {
         }
         let data = match op {
             "hello" => {
-                json!({"name":"ahao-system-monitor","version":env!("CARGO_PKG_VERSION"),"protocol_version":1,"platform":std::env::consts::OS,"capabilities":CAPABILITIES})
+                json!({"name":"ahao-system-monitor","version":env!("CARGO_PKG_VERSION"),"protocol_version":PROTOCOL_VERSION,"platform":std::env::consts::OS,"capabilities":CAPABILITIES})
             }
             "configure" => {
                 let mut v = r.clone();
@@ -217,6 +224,15 @@ impl App {
                     Err(e) => return err("invalid_config", e),
                 };
                 self.state.configure(&c);
+                let targets: Vec<disk::DirTarget> = c
+                    .directories
+                    .iter()
+                    .map(|d| disk::DirTarget {
+                        name: d.name.clone(),
+                        path: d.path.clone(),
+                    })
+                    .collect();
+                self.disk.configure(&targets);
                 self.cfg = c;
                 json!({"groups":self.cfg.groups.len(),"directories":self.cfg.directories.len()})
             }
@@ -230,22 +246,46 @@ impl App {
                     .state
                     .sample(&self.cfg, r["include_threads"].as_bool().unwrap_or(false));
                 let dirs = if r["include_disk"].as_bool() == Some(true) {
-                    self.cfg
-                        .directories
-                        .iter()
-                        .map(|d| disk::collect(&d.name, &d.path))
-                        .collect()
+                    self.disk.snapshot()
                 } else {
                     Vec::<Value>::new()
                 };
                 v["directories"] = json!(dirs);
                 v
             }
-            "shutdown" => json!({"shutdown":true}),
+            "scan_disk" => {
+                let names = match r.get("names") {
+                    None => None,
+                    Some(Value::Array(arr)) => {
+                        if arr.len() > 16 {
+                            return err("invalid_request", "maximum 16 directory names");
+                        }
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let Some(s) = item.as_str() else {
+                                return err("invalid_request", "names must be an array of strings");
+                            };
+                            if s.trim().is_empty() || s.len() > 128 || s.chars().any(char::is_control)
+                            {
+                                return err("invalid_request", "invalid directory name");
+                            }
+                            out.push(s.to_owned());
+                        }
+                        Some(out)
+                    }
+                    Some(_) => return err("invalid_request", "names must be an array of strings"),
+                };
+                let (queued, directories) = self.disk.scan(names.as_deref());
+                json!({"queued": queued, "directories": directories})
+            }
+            "shutdown" => {
+                self.disk.shutdown();
+                json!({"shutdown":true})
+            }
             _ => unreachable!(),
         };
         (
-            json!({"v":1,"id":id,"ok":true,"data":data}),
+            json!({"v":PROTOCOL_VERSION,"id":id,"ok":true,"data":data}),
             op == "shutdown",
         )
     }
@@ -397,7 +437,7 @@ fn response_frame(mut v: Value, limit: usize) -> io::Result<Vec<u8>> {
         None => {
             // Defensive fallback should the non-thread payload ever exceed the
             // limit: preserve correlation, never emit a partial JSON document.
-            let err = json!({"v":1,"id":v.get("id"),"ok":false,"error":{"code":"response_too_large","message":"response exceeds protocol byte budget"}});
+            let err = json!({"v":PROTOCOL_VERSION,"id":v.get("id"),"ok":false,"error":{"code":"response_too_large","message":"response exceeds protocol byte budget"}});
             bounded_json(&err, budget)?
                 .ok_or_else(|| io::Error::other("error frame exceeds byte budget"))?
         }
@@ -412,14 +452,14 @@ fn serve(mut r: impl BufRead, mut w: impl Write) -> io::Result<()> {
     while let Some(valid) = line(&mut r, &mut buf)? {
         let (v, stop) = if !valid {
             (
-                json!({"v":1,"id":null,"ok":false,"error":{"code":"line_too_long","message":"maximum request size: 65536 bytes"}}),
+                json!({"v":PROTOCOL_VERSION,"id":null,"ok":false,"error":{"code":"line_too_long","message":"maximum request size: 65536 bytes"}}),
                 false,
             )
         } else if let Ok(v) = serde_json::from_slice(&buf) {
             app.request(v)
         } else {
             (
-                json!({"v":1,"id":null,"ok":false,"error":{"code":"invalid_json","message":"expected UTF-8 JSON"}}),
+                json!({"v":PROTOCOL_VERSION,"id":null,"ok":false,"error":{"code":"invalid_json","message":"expected UTF-8 JSON"}}),
                 false,
             )
         };
@@ -443,18 +483,18 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
-    fn hello_uses_platform_capabilities_and_preserves_v1() {
-        let (reply, _) = App::new().request(json!({"v":1,"id":"h","op":"hello"}));
-        assert_eq!(reply["v"], 1);
+    fn hello_uses_platform_capabilities_and_protocol_v2() {
+        let (reply, _) = App::new().request(json!({"v":2,"id":"h","op":"hello"}));
+        assert_eq!(reply["v"], 2);
         assert_eq!(reply["id"], "h");
         assert_eq!(reply["ok"], true);
         let d = &reply["data"];
         assert_eq!(d["name"], "ahao-system-monitor");
         assert_eq!(d["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(d["protocol_version"], 1);
+        assert_eq!(d["protocol_version"], 2);
         assert_eq!(d["platform"], std::env::consts::OS);
         let capabilities = d["capabilities"].as_array().unwrap();
-        for cap in ["host", "processes", "directories", "volumes"] {
+        for cap in ["host", "processes", "directories", "volumes", "async_disk"] {
             assert!(capabilities.contains(&json!(cap)));
         }
         assert_eq!(
@@ -469,11 +509,14 @@ mod tests {
             capabilities.contains(&json!("threads_self")),
             cfg!(target_os = "macos")
         );
+        let (v1, _) = App::new().request(json!({"v":1,"id":"old","op":"hello"}));
+        assert_eq!(v1["ok"], false);
+        assert_eq!(v1["error"]["code"], "unsupported_version");
     }
     #[test]
     fn oversized_then_good() {
         let mut wire = vec![b'x'; MAX_LINE + 2];
-        wire.extend_from_slice(b"\n{\"v\":1,\"id\":\"s\",\"op\":\"shutdown\"}\n");
+        wire.extend_from_slice(b"\n{\"v\":2,\"id\":\"s\",\"op\":\"shutdown\"}\n");
         let mut out = vec![];
         serve(&wire[..], &mut out).unwrap();
         let v: Vec<Value> = std::str::from_utf8(&out)
@@ -485,7 +528,7 @@ mod tests {
         assert_eq!(v[1]["ok"], true);
     }
     fn padded_hello(size: usize) -> Vec<u8> {
-        let mut body = "{\"v\":1,\"id\":\"样\",\"op\":\"hello\"}"
+        let mut body = "{\"v\":2,\"id\":\"样\",\"op\":\"hello\"}"
             .as_bytes()
             .to_vec();
         body.resize(size, b' ');
@@ -510,7 +553,7 @@ mod tests {
             let mut wire = padded_hello(MAX_LINE + 1);
             wire.extend_from_slice(delimiter);
             if !delimiter.is_empty() {
-                wire.extend_from_slice(b"{\"v\":1,\"id\":\"s\",\"op\":\"shutdown\"}\n");
+                wire.extend_from_slice(b"{\"v\":2,\"id\":\"s\",\"op\":\"shutdown\"}\n");
             }
             let mut out = vec![];
             serve(io::BufReader::with_capacity(1, wire.as_slice()), &mut out).unwrap();
@@ -535,7 +578,7 @@ mod tests {
     }
     #[test]
     fn response_exact_limit_counts_final_lf() {
-        let v = json!({"v":1,"id":"z","ok":true,"data":{"name":"汉\u{1}"}});
+        let v = json!({"v":2,"id":"z","ok":true,"data":{"name":"汉\u{1}"}});
         let size = serde_json::to_vec(&v).unwrap().len() + 1;
         let frame = response_frame(v.clone(), size).unwrap();
         assert_eq!(frame.len(), size);
@@ -550,10 +593,10 @@ mod tests {
         let long_threads = (1..=3500)
             .map(|tid| json!({"tid":tid,"name":name,"issues":[],"cpu_time_ms":1}))
             .collect::<Vec<Value>>();
-        let v = json!({"v":1,"id":"sample","ok":true,"data":{
+        let v = json!({"v":2,"id":"sample","ok":true,"data":{
             "timestamp_ms":123,"logical_cores":16,
             "host":{"memory_total_bytes":2048,"issues":[]},
-            "directories":[{"name":"logs","bytes":1234,"issues":["entry_limit"],"partial":true}],
+            "directories":[{"name":"logs","status":"partial","scanning":false,"scanned_at_ms":123,"bytes":1234,"files":10,"issues":["entry_limit"],"partial":true}],
             "issues":["original_sample_issue"],
             "processes":[
                 {"pid":1,"rss_bytes":101,"threads":[{"tid":5,"name":"normal","issues":[]}],"issues":["original_process_issue"]},
@@ -598,7 +641,7 @@ mod tests {
     }
     #[test]
     fn non_thread_payload_overflow_returns_correlated_error() {
-        let v = json!({"v":1,"id":"sample","ok":true,"data":{"host":{"name":"x".repeat(1024)}}});
+        let v = json!({"v":2,"id":"sample","ok":true,"data":{"host":{"name":"x".repeat(1024)}}});
         let frame = response_frame(v, 256).unwrap();
         assert!(frame.len() <= 256);
         let reply: Value = serde_json::from_slice(&frame).unwrap();
@@ -609,20 +652,36 @@ mod tests {
     #[test]
     fn invalid_does_not_replace() {
         let mut app = App::new();
-        let ok=app.request(json!({"v":1,"id":"x","op":"configure","groups":[{"name":"self","pids":[std::process::id()]}]}));
+        let ok = app.request(
+            json!({"v":2,"id":"x","op":"configure","groups":[{"name":"self","pids":[std::process::id()]}]}),
+        );
         assert_eq!(ok.0["ok"], true);
         let bad =
-            app.request(json!({"v":1,"id":"x","op":"configure","groups":[{"name":"","pids":[]}]}));
+            app.request(json!({"v":2,"id":"x","op":"configure","groups":[{"name":"","pids":[]}]}));
         assert_eq!(bad.0["ok"], false);
         assert_eq!(app.cfg.groups.len(), 1)
     }
     #[test]
-    fn bad_flag() {
+    fn bad_flag_and_scan_disk_validation() {
+        let mut app = App::new();
         assert_eq!(
-            App::new()
-                .request(json!({"v":1,"id":"e","op":"sample","include_threads":"yes"}))
+            app.request(json!({"v":2,"id":"e","op":"sample","include_threads":"yes"}))
                 .0["error"]["code"],
             "invalid_request"
-        )
+        );
+        assert_eq!(
+            app.request(json!({"v":2,"id":"e2","op":"scan_disk","names":"bad"}))
+                .0["error"]["code"],
+            "invalid_request"
+        );
+        assert_eq!(
+            app.request(json!({"v":2,"id":"e3","op":"scan_disk","names":[""]}))
+                .0["error"]["code"],
+            "invalid_request"
+        );
+        let ok = app.request(json!({"v":2,"id":"s1","op":"scan_disk"}));
+        assert_eq!(ok.0["ok"], true);
+        assert_eq!(ok.0["data"]["queued"], 0);
+        assert_eq!(ok.0["data"]["directories"], json!([]));
     }
 }

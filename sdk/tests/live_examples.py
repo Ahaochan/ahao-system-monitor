@@ -29,7 +29,7 @@ def verify(command, group):
         host_pid = int(markers[0])
         assert host_pid > 0
         hello, before, after = [json.loads(line) for line in stdout.splitlines()]
-        assert hello["protocol_version"] == 1 and hello["name"] == "ahao-system-monitor"
+        assert hello["protocol_version"] == 2 and hello["name"] == "ahao-system-monitor"
         assert after["timestamp_ms"] > before["timestamp_ms"] and after["logical_cores"] >= 1
         for row in (before, after):
             processes = row["processes"]

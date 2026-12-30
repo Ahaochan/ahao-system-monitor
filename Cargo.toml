@@ -1,6 +1,6 @@
 [package]
 name = "ahao-system-monitor"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 publish = false
 description = "Local, read-only system metrics sidecar over versioned JSON lines"

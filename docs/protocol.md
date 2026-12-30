@@ -1,29 +1,31 @@
-# 协议 v1：本地 stdin / stdout
+# 协议 v2：本地 stdin / stdout
 
 每个 UTF-8 JSON 对象独占一行，换行结尾；没有 HTTP 端口、订阅推送或后台主动输出。stdout 只含响应，stderr 与协议分开。按请求逐行读取响应；客户端通过 `id` 配对，调用方应自行保证未结束请求的 ID 唯一。不要发 pretty-printed 多行 JSON。单行请求最多 65,536 个 UTF-8 内容字节（LF 或 CRLF 行尾不计）；响应行至多 8,388,608 字节（含 LF；这是单帧传输预算，不是 Sidecar 进程内存上限）。完整 JSON 后直接 EOF 仍兼容，但宿主应发送标准换行；`id` 为 1–128 个 UTF-8 字节。关闭 stdin 也会结束进程。
 
-## 四种操作
+## 五种操作
 
 以下是独立的示例行；接入时把 `1234` 换成宿主的真实 PID，项目目录换为机器上已有的本地目录（Windows 示例 C:\app-data\logs；Linux/macOS 可用 /home/user/app-data/logs 或 /Users/user/app-data/logs 等真实绝对路径）。
 
 ```jsonl
-{"v":1,"id":"1","op":"hello"}
-{"v":1,"id":"2","op":"configure","groups":[{"name":"worker","pids":[1234],"include_descendants":true}],"directories":[{"name":"任务日志","path":"C:\\app-data\\logs"}]}
-{"v":1,"id":"3","op":"sample","include_threads":true,"include_disk":false}
-{"v":1,"id":"4","op":"shutdown"}
+{"v":2,"id":"1","op":"hello"}
+{"v":2,"id":"2","op":"configure","groups":[{"name":"worker","pids":[1234],"include_descendants":true}],"directories":[{"name":"任务日志","path":"C:\\app-data\\logs"}]}
+{"v":2,"id":"3","op":"sample","include_threads":true,"include_disk":true}
+{"v":2,"id":"4","op":"scan_disk","names":["任务日志"]}
+{"v":2,"id":"5","op":"shutdown"}
 ```
 
 | 操作 | 返回的 `data` 和边界 |
 |---|---|
-| `hello` | `name,version,protocol_version,platform,capabilities`。程序版本与协议版本不是一回事；旧宿主应忽略不认识的**响应**字段。 |
-| `configure` | 全量替换，非增量合并；省略的组/目录列表视为空。返回生效的 `groups,directories` 数量。配置无效则保留旧配置；成功时重新绑定当前根 PID 身份；主机及连续采样的相同进程/线程身份保留有效差分基线，新身份仍需预热。 |
-| `sample` | `include_threads`、`include_disk` 都是布尔值，默认 false；未请求的线程/目录列表为空，不代表系统无此类数据。主机及已注册进程照常采集。 |
-| `shutdown` | 回应 `{"shutdown":true}` 后退出。 |
+| `hello` | `name,version,protocol_version,platform,capabilities`（v2 含 `async_disk`）。程序版本与协议版本不是一回事；旧宿主应忽略不认识的**响应**字段。 |
+| `configure` | 全量替换，非增量合并；省略的组/目录列表视为空。返回生效的 `groups,directories` 数量。配置无效则保留旧配置；成功时重新绑定当前根 PID 身份；主机及连续采样的相同进程/线程身份保留有效差分基线，新身份仍需预热。对 `(name, path)` 未变的目录保留已有后台磁盘快照；新增或路径变更的目录立即加入低优先级后台扫描队列（不阻塞 `configure` 返回）。 |
+| `sample` | `include_threads`、`include_disk` 都是布尔值，默认 false；未请求的线程/目录列表为空，不代表系统无此类数据。主机及已注册进程照常采集。`include_disk:true` 仅读取后台磁盘扫描器的最新快照（O(1) 非阻塞），绝不阻塞实时 CPU/线程采样。 |
+| `scan_disk` | 可选 `names: string[]`（最多 16 项），省略时重扫所有已配置目录；传入空数组 `[]` 仅读取当前目录快照不触发重扫。返回 `queued` 与当前 `directories` 快照（非阻塞）；重扫期间保留上次完整结果直至新扫描完成并原子替换。 |
+| `shutdown` | 取消进行中的后台扫描、等待线程退出，回应 `{"shutdown":true}` 后退出。 |
 
-成功外层为 `{"v":1,"id":"4","ok":true,"data":{"shutdown":true}}`；错误示例：
+成功外层为 `{"v":2,"id":"5","ok":true,"data":{"shutdown":true}}`；错误示例：
 
 ```json
-{"v":1,"id":"2","ok":false,"error":{"code":"invalid_config","message":"invalid directory name or path; supply an absolute local project directory"}}
+{"v":2,"id":"2","ok":false,"error":{"code":"invalid_config","message":"invalid directory name or path; supply an absolute local project directory"}}
 ```
 
 不可解码的输入、超长行或非法 ID 可返回 `id:null`；下一行仍独立处理。错误代码还包括 `invalid_json`、`invalid_request`、`line_too_long`、`unknown_op`、`unsupported_version`、`response_too_large`（极端情况下不能在响应预算内保留基础快照）。操作及配置只接受协议明确列出的请求字段。**收到 ok:true 是请求成功，不代表所有指标都可用。** 检查每层的 `issues`、字段的 `null` 和目录的 `partial`。
@@ -51,8 +53,8 @@
 | process | uss_bytes | 真实独占驻留字节；Windows 由工作集页统计，其他平台按系统可观测的等价指标实现。无等价指标、权限或查询预算受限时为 null。 |
 | process | private_commit_bytes | 实际私有提交字节，可含当前未驻留的内存；没有等价系统指标时返回 null。**不是** USS，不能在 USS 为空时无标记替代。 |
 | process.threads[] | tid / name / created_100ns，加上述 CPU 字段 | 所在进程的操作系统线程，不是逻辑 CPU 核或应用协程。只有 OS 线程确有描述才有 name；也可为 null。 |
-| directory | name / path / bytes / files | 常规文件项逻辑长度总和及项数。不是磁盘分配空间：稀疏文件可能高估，硬链接未去重。不会读取文件正文。 |
-| directory | partial / issues | 根在采样前消失或不可读时 bytes/files 为 null；可读空目录为 0。中途受限时 partial=true，数字仅为已遍历下界。 |
+| directory | name / path / status / scanning / scanned_at_ms | `status` 为 `"scanning"`（首次扫描中，bytes/files 为 null）、`"ready"`（完整精确结果）、`"partial"`（遇权限受限或安全上限，为已遍历下界）、`"error"`（根目录不可用/不可读）。`scanning:true` 表示后台有刷新正在执行（重扫期间仍返回上次完成的快照）。 |
+| directory | bytes / files / partial / issues | 常规文件项逻辑长度总和及项数。不是磁盘分配空间：稀疏文件可能高估，硬链接未去重。不会读取文件正文。仅 `status=="partial"` 时 `partial=true`。 |
 | directory | volume_total_bytes / volume_available_bytes | 所在卷按调用用户可见的容量/可用量，不是该目录大小。不可把同卷多个目录的容量相加。 |
 
 主机、进程、线程、目录和整个快照均可包含 `issues: string[]`；保留诊断文字；除以下明确约定外，不要把自由诊断文本当永久枚举。顶层 `process_scope_partial` / `thread_scope_partial` 表示对应范围不完整。超过响应字节预算时优先保留主机、进程和目录指标、裁减线程明细，顶层同时标记 `thread_scope_partial`、`threads:response_budget`，被裁减的进程标记 `threads:response_budget`。不要把部分合计显示成完整结果。系统指标是顺序采样，非原子快照。CPU 首帧及身份变化时需预热；重新配置不重置仍连续采样的相同身份及主机基线；线程关闭后再启用，也需两次**连续启用线程**的样本。不可用值保留 `null`；图表上画缺口而不是 0。
@@ -69,4 +71,4 @@ Windows、Linux、macOS 使用各自原生采样适配器。线程名称和创�
 
 Windows 10 1607 动态 API 路径、macOS 交叉编译均不等于对应系统实机验收；实际已验收平台见版本验收记录。正常路径无需管理员权限；受保护进程无法读取时必须接受部分结果，而不是为监控提权。
 
-进程/线程有上限及协作式工作预算（进程范围 256，线程候选 4096，约 3 秒软预算）。配置根路径从卷根起最多 64 个正常目录组件（超限返回 `invalid_config`，不是扫描截断）；每个目录独立递归上限 64 层（扫描根为第 1 层）、20,000 项、250 毫秒软预算；跳过符号链接、目录联接等重解析点。Unix 使用 fd-relative nofollow 访问；Linux 通过挂载 ID 和本地文件系统 allowlist（包含 overlay VFS，不保证其底层 backing）排除直接远程/未知文件系统；macOS 使用本地挂载标志与已知本地 FS；不能配置根或挂载卷根，遍历不跨挂载/设备边界，记录 mount_boundary（属于有意排除）而非将排除项计算为零占用。容量通过 fstatvfs 查询，失败返回 null 与 volume_unavailable。软预算不是对阻塞系统调用的硬实时保证；大量文件可能每次都得到下界，并不会自动断点补全。处于包含关系的目录可重复统计同一文件，不应直接求和。
+进程/线程有上限及协作式工作预算（进程范围 256，线程候选 4096，约 3 秒软预算）。配置根路径从卷根起最多 64 个正常目录组件（超限返回 `invalid_config`，不是扫描截断）；目录统计在独立低优先级后台线程中异步执行（Windows 宽目录支持最多 4 路有界并行遍历），每个目录独立递归上限 64 层（扫描根为第 1 层）、1,000,000 项、30 秒安全上限；跳过符号链接、目录联接等重解析点。Unix 使用 fd-relative nofollow 访问；Linux 通过挂载 ID 和本地文件系统 allowlist（包含 overlay VFS，不保证其底层 backing）排除直接远程/未知文件系统；macOS 使用本地挂载标志与已知本地 FS；不能配置根或挂载卷根，遍历不跨挂载/设备边界，记录 mount_boundary（属于有意排除）而非将排除项计算为零占用。容量通过 fstatvfs 查询，失败返回 null 与 volume_unavailable。处于包含关系的目录可重复统计同一文件，不应直接求和。

@@ -1,4 +1,4 @@
-"""Local v1 sidecar transport. Own one instance per host application/event loop."""
+"""Local v2 sidecar transport. Own one instance per host application/event loop."""
 import asyncio
 import copy
 from collections.abc import Mapping
@@ -45,7 +45,7 @@ class MonitorClient:
         proc = self._proc
         self._seq += 1
         rid = str(self._seq)
-        raw = json.dumps({**fields, "v": 1, "id": rid, "op": op},
+        raw = json.dumps({**fields, "v": 2, "id": rid, "op": op},
                          ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
         if len(raw) > _REQUEST_LIMIT:
             raise ValueError("request exceeds 64 KiB (JSON content)")
@@ -59,7 +59,7 @@ class MonitorClient:
                 raise TransportError("incomplete or oversized response")
             reply = json.loads(line.decode("utf-8"))
             if (not isinstance(reply, dict) or type(reply.get("v")) is not int
-                    or reply["v"] != 1 or reply.get("id") != rid
+                    or reply["v"] != 2 or reply.get("id") != rid
                     or type(reply.get("ok")) is not bool):
                 raise TransportError("invalid reply envelope or correlation ID")
             if not reply["ok"] and isinstance(reply.get("error"), dict):
@@ -173,6 +173,13 @@ class MonitorClient:
 
     async def sample(self, *, include_disk=False, include_threads=False):
         return await self._request("sample", {"include_disk": include_disk, "include_threads": include_threads})
+
+    async def scan_disk(self, *, names=None):
+        if names is None:
+            return await self._request("scan_disk", {})
+        if not isinstance(names, (list, tuple)):
+            raise TypeError("names must be a sequence of directory names")
+        return await self._request("scan_disk", {"names": list(names)})
 
     async def close(self):
         # A cancelled waiter must not cancel shutdown or make repeated close()

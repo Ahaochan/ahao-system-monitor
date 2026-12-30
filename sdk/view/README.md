@@ -4,7 +4,7 @@
 
 ## 最小接入
 
-由宿主**后端**启动 sidecar 并读其 stdout，将受限的采样数据通过项目已有接口交给前端。以下假设 `envelope` 是该接口返回的 v1 sample 成功或错误回执，`history` 是宿主保留的规范化快照数组。不是虚构的 HTTP 接口，也不需另开监听端口。
+由宿主**后端**启动 sidecar 并读其 stdout，将受限的采样数据通过项目已有接口交给前端。以下假设 `envelope` 是该接口返回的 v2 sample 成功或错误回执，`history` 是宿主保留的规范化快照数组。不是虚构的 HTTP 接口，也不需另开监听端口。
 
 ```js
 import { decodeSample, processRows, threadSummary, trendSeries, directoryRows, directorySize } from './lib/index.mjs';

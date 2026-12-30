@@ -1,4 +1,4 @@
-/** Presentation primitives for monitor protocol v1. No timers, transport, DOM or storage. */
+/** Presentation primitives for monitor protocol v2. No timers, transport, DOM or storage. */
 export type Metric = number | null;
 export interface HostSample {
     issues: string[];
@@ -30,9 +30,13 @@ export interface ProcessSample {
     threads: ThreadSample[];
     issues: string[];
 }
+export type DirectoryStatus = 'scanning' | 'ready' | 'partial' | 'error';
 export interface DirectorySample {
     name: string;
     path: string;
+    status: DirectoryStatus;
+    scanning: boolean;
+    scanned_at_ms: Metric;
     bytes: Metric;
     files: Metric;
     partial: boolean;
@@ -48,7 +52,7 @@ export interface Sample {
     directories: DirectorySample[];
     issues: string[];
 }
-/** Accepts only a v1 sample success envelope, never silently turns a failure into an empty screen. */
+/** Accepts only a v2 sample success envelope, never silently turns a failure into an empty screen. */
 export declare function decodeSample(wire: unknown): Sample;
 export declare function normalizeSample(raw: unknown): Sample;
 export type CpuBasis = 'single' | 'machine';
@@ -92,7 +96,7 @@ export declare function threadRows(s: Sample, o?: ThreadOptions): ThreadRow[];
 export declare function directoryRows(s: Sample): DirectorySample[];
 export declare function formatPercent(value: Metric, digits?: number): string;
 export declare function formatBytes(value: Metric): string;
-export declare function directorySize(d: DirectorySample): string;
+export declare function directorySize(d: Pick<DirectorySample, 'bytes' | 'partial'>): string;
 export declare function hostUsedMemory(s: Sample): Metric;
 /** Scope completeness describes member coverage, not availability of every metric.
  * Counts are observed; partial scopes do not expose deceptively complete totals. */

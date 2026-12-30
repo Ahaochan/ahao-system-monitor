@@ -2,8 +2,9 @@
 //! files are never opened for reading; directory handles pin the objects
 //! being inspected even if their path changes during a sample.
 
-use super::{PathCheckError, CONFIG_ROOT_COMPONENT_BUDGET, SCAN_LEVEL_BUDGET};
-use serde_json::{json, Value};
+use super::{
+    now_ms, DiskMeasurement, PathCheckError, CONFIG_ROOT_COMPONENT_BUDGET, SCAN_LEVEL_BUDGET,
+};
 use std::{
     collections::BTreeSet,
     ffi::{CStr, CString},
@@ -14,6 +15,7 @@ use std::{
         unix::ffi::OsStrExt,
     },
     path::{Component, Path},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 #[cfg(target_os = "linux")]
@@ -384,34 +386,60 @@ fn inspect(parent: RawFd, name: &CStr, mount: MountId) -> io::Result<Entry> {
     }
 }
 
-pub(super) fn measure(name: &str, path: &str, limit: usize, timeout: Duration) -> Value {
+pub(super) fn measure(
+    path: &str,
+    limit: usize,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Option<DiskMeasurement> {
     let start = Instant::now();
-    let mut out = json!({"name":name,"path":path,"bytes":null,"files":null,"partial":true,
-                         "volume_total_bytes":null,"volume_available_bytes":null,"issues":[]});
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     let Ok(root) = checked(path) else {
-        out["issues"] = json!(["directory_unavailable"]);
-        return out;
+        return Some(DiskMeasurement {
+            status: "error",
+            scanned_at_ms: now_ms(),
+            bytes: None,
+            files: None,
+            partial: false,
+            volume_total_bytes: None,
+            volume_available_bytes: None,
+            issues: vec!["directory_unavailable".to_string()],
+        });
     };
     let mut issues = BTreeSet::new();
     // fstatvfs on a validated readable directory handle works across OSes;
     // never ask a fresh pathname that could now resolve elsewhere.
     let entries = Dir::open(&root.fd);
     let volume_fd = entries.as_ref().map_or(root.fd.as_raw_fd(), |dir| dir.fd());
-    if let Some((total, avail)) = volume(volume_fd) {
-        out["volume_total_bytes"] = json!(total);
-        out["volume_available_bytes"] = json!(avail);
-    } else {
-        issues.insert("volume_unavailable");
-    }
+    let (volume_total_bytes, volume_available_bytes) = match volume(volume_fd) {
+        Some((total, avail)) => (Some(total), Some(avail)),
+        None => {
+            issues.insert("volume_unavailable");
+            (None, None)
+        }
+    };
     let Ok(entries) = entries else {
         issues.insert("directory_unreadable");
-        out["issues"] = json!(issues);
-        return out;
+        return Some(DiskMeasurement {
+            status: "error",
+            scanned_at_ms: now_ms(),
+            bytes: None,
+            files: None,
+            partial: false,
+            volume_total_bytes,
+            volume_available_bytes,
+            issues: issues.into_iter().map(str::to_string).collect(),
+        });
     };
     let mut stack = vec![entries];
     let (mut bytes, mut files, mut examined) = (0u64, 0u64, 0usize);
     let mut partial = false;
     while let Some(dir) = stack.last_mut() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         if start.elapsed() >= timeout {
             issues.insert("time_limit");
             partial = true;
@@ -472,11 +500,19 @@ pub(super) fn measure(name: &str, path: &str, limit: usize, timeout: Duration) -
             }
         }
     }
-    out["bytes"] = json!(bytes);
-    out["files"] = json!(files);
-    out["partial"] = json!(partial);
-    out["issues"] = json!(issues);
-    out
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(DiskMeasurement {
+        status: if partial { "partial" } else { "ready" },
+        scanned_at_ms: now_ms(),
+        bytes: Some(bytes),
+        files: Some(files),
+        partial,
+        volume_total_bytes,
+        volume_available_bytes,
+        issues: issues.into_iter().map(str::to_string).collect(),
+    })
 }
 
 #[cfg(test)]
